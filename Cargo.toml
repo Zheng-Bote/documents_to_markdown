@@ -1,8 +1,8 @@
 [package]
 name = "documents_to_md"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Konvertiert Dokumente (DOCX, ODT, XLSX, PPTX, EPUB, RTF, CSV, PDF u.a.) nach Markdown via anydoc"
+description = "Convert documents (DOCX, ODT, XLSX, PPTX, EPUB, RTF, CSV, PDF, etc.) to Markdown via anydoc and PP-OCRv6"
 license = "MIT"
 
 [dependencies]

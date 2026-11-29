@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to `documents_to_md` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-11-29
+
+### Added
+- **Hardware-Adaptive PDF & PP-OCRv6 Hybrid Engine**:
+  - Integrated `pdf-inspector` and PaddleOCR `PP-OCRv6` (ONNX Runtime) for intelligent PDF parsing.
+  - Native text pages are extracted directly in milliseconds without rasterization.
+  - Scanned/image-only pages are automatically routed to the hardware-accelerated PP-OCRv6 pipeline.
+- **Hardware Detection & SIMD Optimization**:
+  - Automatic detection of host CPU cores, memory (RAM), GPU architecture, and VRAM.
+  - SIMD raster conversion kernels: ARM64 NEON (128-bit ASIMD) and x86_64 AVX2/AVX-512.
+  - SIMD empty-page ink check: Skips blank pages prior to neural network inference.
+  - Dedicated hardware accelerators supported via ONNX Runtime Execution Providers:
+    - **Apple CoreML**: CPU + GPU + Neural Engine on Apple Silicon (M1..M5 Max).
+    - **NVIDIA CUDA**: CUDA execution with tuned VRAM memory arenas on Linux/x86.
+    - **Intel OpenVINO**: CPU SIMD and iGPU/NPU acceleration.
+    - **Pure CPU SIMD**: Fallback execution provider.
+- **CLI Options**:
+  - `--hw-info`: Displays host hardware capabilities, detected SIMD instruction sets, and execution provider configuration, then exits cleanly.
+  - `--hw-profile <PROFILE>`: Selects hardware tuning presets (`auto`, `intel-6c-64g-8vram`, `mac-m1-32g`, `mac-m5-max-64g`, `cpu-simd`).
+  - `--ocr <MODE>`: Selects OCR mode for PDF files (`auto`, `force`, `off`).
+  - `--ocr-dpi <DPI>`: Custom rasterization resolution for OCR pages.
+  - `--ocr-offline`: Enforces local cache usage without downloading models.
+- **Documentation**:
+  - Bilingual README files: English `README.md` and German `README_de.md`.
+  - Added `NOTICE` file documenting licenses and attributions for third-party libraries and models.
+
+### Changed
+- Translated all CLI help texts, argument value names, log output, and internal source code comments from German to English.
+- Updated package description and CLI version output.
+
+---
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- Initial release of `documents_to_md`.
+- Multi-format document conversion via `anydoc`: DOCX, DOCM, DOC, ODT, XLSX, XLSM, XLSB, XLS, ODS, PPTX, PPTM, PPSX, PPSM, PPT, PPS, POT, ODP, EPUB, RTF, CSV, and PDF.
+- Quality-based format prioritization when multiple file formats share the same stem in a directory.
+- Recursive directory scanning, `--dry-run`, `--skip-existing`, and `--stdout` support.
+- CLI options `--version` and `--help`.

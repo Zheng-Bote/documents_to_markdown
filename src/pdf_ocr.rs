@@ -102,7 +102,7 @@ pub struct AdaptiveRenderError(String);
 
 impl std::fmt::Display for AdaptiveRenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PDF-Renderer Fehler: {}", self.0)
+        write!(f, "PDF renderer error: {}", self.0)
     }
 }
 
@@ -359,13 +359,13 @@ fn render_pages_via_lopdf_images(
     _dpi: f32,
 ) -> Result<Vec<RenderedPage>> {
     let doc = lopdf::Document::load_mem(pdf_bytes)
-        .context("Konnte PDF nicht mit lopdf für Bild-Extraktion laden")?;
+        .context("Could not load PDF with lopdf for image extraction")?;
     let page_map = doc.get_pages();
     let mut rendered_pages = Vec::with_capacity(pages.len());
 
     for &page_num in pages {
         let Some(&page_id) = page_map.get(&page_num) else {
-            bail!("Seite {page_num} existiert nicht im PDF");
+            bail!("Page {page_num} does not exist in PDF");
         };
 
         let mut best_rgb: Option<RgbImage> = None;
@@ -511,8 +511,8 @@ pub fn ensure_onnx_runtime_loaded() -> Result<PathBuf> {
 
     res.clone().map_err(|e| {
         anyhow!(
-            "ONNX Runtime konnte nicht geladen werden ({e}).\n\
-             Tipp: Auf macOS via `brew install onnxruntime` installieren oder `ORT_DYLIB_PATH` setzen."
+            "Could not load ONNX Runtime ({e}).\n\
+             Tip: On macOS install via `brew install onnxruntime` or set `ORT_DYLIB_PATH`."
         )
     })
 }
@@ -584,13 +584,13 @@ impl HardwareAwareOcrEngine {
 
         let detection = models
             .get(ModelArtifactKind::TextDetection)
-            .context("PP-OCRv6 TextDetection Modell fehlt")?;
+            .context("PP-OCRv6 TextDetection model missing")?;
         let recognition = models
             .get(ModelArtifactKind::TextRecognition)
-            .context("PP-OCRv6 TextRecognition Modell fehlt")?;
+            .context("PP-OCRv6 TextRecognition model missing")?;
         let dictionary = models
             .get(ModelArtifactKind::CharacterDictionary)
-            .context("PP-OCRv6 CharacterDictionary fehlt")?;
+            .context("PP-OCRv6 CharacterDictionary missing")?;
 
         let accel_config = plan.build_ort_session_config(true, None);
         let cpu_config = plan.build_ort_session_config(false, None);
@@ -611,7 +611,7 @@ impl HardwareAwareOcrEngine {
                     plan,
                     &cpu_config,
                 )
-                .context("Konnte PP-OCRv6 ONNX-Sessions nicht initialisieren")?;
+                .context("Could not initialize PP-OCRv6 ONNX sessions")?;
                 (
                     w,
                     cpu_config,
@@ -724,7 +724,7 @@ impl HardwareAwareOcrEngine {
                 mean_confidence: None,
                 model: self.model.clone(),
                 processing_time_ms: 0,
-                warnings: vec!["Leere Seite via SIMD-Ink-Check übersprungen".to_string()],
+                warnings: vec!["Empty page skipped via SIMD ink check".to_string()],
             });
         }
 
@@ -916,7 +916,7 @@ fn rendered_page_to_rgb_image(page: &RenderedPage) -> Result<RgbImage> {
             }
             RgbImage::from_raw(w, h, rgb).ok_or_else(|| anyhow!("Invalid Gray8 buffer"))
         }
-        _ => bail!("Nicht unterstütztes Pixelformat"),
+        _ => bail!("Unsupported pixel format"),
     }
 }
 
@@ -965,10 +965,10 @@ fn get_or_init_ocr_engine(
     }
 
     let store = ModelStore::from_options(ocr_options)
-        .context("Konnte ModelStore für PP-OCRv6 nicht initialisieren")?;
+        .context("Could not initialize ModelStore for PP-OCRv6")?;
     if verbose && store.resolve(&PP_OCR_V6_SMALL).is_err() {
         eprintln!(
-            "Info: Lade PP-OCRv6 Small ONNX-Modelle (~31 MB) in lokalen Cache ({})...",
+            "Info: Downloading PP-OCRv6 Small ONNX models (~31 MB) into local cache ({})...",
             store.cache_root().display()
         );
     }
@@ -978,7 +978,7 @@ fn get_or_init_ocr_engine(
             ocr_options.model_downloads,
             &HttpModelDownloader::default(),
         )
-        .context("Konnte PP-OCRv6 ONNX-Modelle weder im Cache finden noch herunterladen")?;
+        .context("Could not find in cache nor download PP-OCRv6 ONNX models")?;
 
     let engine = Arc::new(HardwareAwareOcrEngine::build(&model_paths, plan)?);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -998,11 +998,11 @@ pub fn convert_pdf_hybrid(
 ) -> Result<PdfConversionReport> {
     let started = Instant::now();
     let bytes = std::fs::read(pdf_path)
-        .with_context(|| format!("Konnte PDF-Datei {} nicht lesen", pdf_path.display()))?;
+        .with_context(|| format!("Could not read PDF file {}", pdf_path.display()))?;
 
     // Fast path: if OCR is not forced, try native process_pdf_mem + extract_pages_markdown_mem
     let extraction = pdf_inspector::extract_pages_markdown_mem(&bytes, None)
-        .with_context(|| format!("pdf-inspector Fehler bei {}", pdf_path.display()))?;
+        .with_context(|| format!("pdf-inspector error on {}", pdf_path.display()))?;
     let page_count = extraction.pages.len() as u32;
     let pages_needing_ocr = extraction.pages_needing_ocr.clone();
 
@@ -1013,8 +1013,8 @@ pub fn convert_pdf_hybrid(
             page_count,
             pages_needing_ocr,
             pages_routed_to_ocr: Vec::new(),
-            renderer_backend: "Nativ (kein Rendering nötig)".to_string(),
-            ocr_execution_provider: "Nicht benötigt (100% nativer PDF-Text)".to_string(),
+            renderer_backend: "Native (no rendering required)".to_string(),
+            ocr_execution_provider: "Not needed (100% native PDF text)".to_string(),
             total_time_ms: started.elapsed().as_millis() as u64,
             render_time_ms: 0,
             ocr_time_ms: 0,
@@ -1025,7 +1025,7 @@ pub fn convert_pdf_hybrid(
         // When OCR is explicitly turned off, assemble all native text pages and note skipped OCR pages
         if !pages_needing_ocr.is_empty() && verbose {
             eprintln!(
-                "Hinweis: {} von {} Seiten in {} benötigen OCR ({:?}), --ocr off aktiv -> extrahiere verfügbaren nativen Text.",
+                "Notice: {} of {} pages in {} require OCR ({:?}), --ocr off active -> extracting available native text.",
                 pages_needing_ocr.len(),
                 page_count,
                 pdf_path.display(),
@@ -1035,7 +1035,7 @@ pub fn convert_pdf_hybrid(
         let md = assemble_pages_markdown(&extraction.pages);
         if md.trim().is_empty() {
             bail!(
-                "PDF {} enthält keinen extrahierbaren Text ({} Seiten benötigen OCR, aber --ocr off wurde gesetzt).",
+                "PDF {} contains no extractable text ({} pages need OCR, but --ocr off was set).",
                 pdf_path.display(),
                 pages_needing_ocr.len()
             );
@@ -1045,8 +1045,8 @@ pub fn convert_pdf_hybrid(
             page_count,
             pages_needing_ocr,
             pages_routed_to_ocr: Vec::new(),
-            renderer_backend: "Deaktiviert (--ocr off)".to_string(),
-            ocr_execution_provider: "Deaktiviert (--ocr off)".to_string(),
+            renderer_backend: "Disabled (--ocr off)".to_string(),
+            ocr_execution_provider: "Disabled (--ocr off)".to_string(),
             total_time_ms: started.elapsed().as_millis() as u64,
             render_time_ms: 0,
             ocr_time_ms: 0,
@@ -1056,7 +1056,7 @@ pub fn convert_pdf_hybrid(
     // Determine which 1-indexed pages are routed to PP-OCRv6
     let mode: OcrMode = ocr_mode.into();
     let routed_pages = route_ocr_pages(mode, page_count, &pages_needing_ocr, None)
-        .context("Konnte OCR-Seiten-Routing nicht berechnen")?;
+        .context("Could not calculate OCR page routing")?;
 
     let dpi = custom_dpi.unwrap_or(plan.default_render_dpi);
     let render_options = RenderOptions::new().dpi(dpi);
@@ -1068,7 +1068,7 @@ pub fn convert_pdf_hybrid(
 
     if verbose && !routed_pages.is_empty() {
         eprintln!(
-            "OCR-Routing für {}: {} von {} Seite(n) werden via PP-OCRv6 verarbeitet (Seiten: {:?}, {:.0} DPI, {} Worker)...",
+            "OCR routing for {}: {} of {} page(s) processed via PP-OCRv6 (pages: {:?}, {:.0} DPI, {} workers)...",
             pdf_path.display(),
             routed_pages.len(),
             page_count,
@@ -1116,14 +1116,14 @@ pub fn convert_pdf_hybrid(
                 )
                 .with_context(|| {
                     format!(
-                        "Fehler bei PP-OCRv6 Ausführung auf Seiten {:?} von {}",
+                        "Error running PP-OCRv6 on pages {:?} of {}",
                         chunk,
                         pdf_path.display()
                     )
                 })?;
 
                 let fused = fuse_ocr_pages(&native_chunk, &run, page_count, &fusion_options)
-                    .context("Fehler beim Zusammenführen (Fusion) der OCR-Ergebnisse")?;
+                    .context("Error fusing OCR results")?;
 
                 render_time_ms += fused.render_time_ms;
                 ocr_time_ms += fused.ocr_time_ms;
@@ -1177,8 +1177,8 @@ pub fn convert_pdf_hybrid(
             let native_pages_count = (page_count as usize).saturating_sub(pages_needing_ocr.len());
             if !native_md.trim().is_empty() && native_pages_count > 0 {
                 eprintln!(
-                    "Warnung: PP-OCRv6 für {} Seite(n) ({:?}) nicht verfügbar ({ocr_err:#}).\n\
-                     -> Extrahiere die {native_pages_count} nativen Textseiten von {}.",
+                    "Warning: PP-OCRv6 for {} page(s) ({:?}) unavailable ({ocr_err:#}).\n\
+                     -> Extracting {native_pages_count} native text pages from {}.",
                     pages_needing_ocr.len(),
                     pages_needing_ocr,
                     pdf_path.display()
@@ -1188,8 +1188,8 @@ pub fn convert_pdf_hybrid(
                     page_count,
                     pages_needing_ocr,
                     pages_routed_to_ocr: Vec::new(),
-                    renderer_backend: "Nativ-Fallback (OCR übersprungen)".to_string(),
-                    ocr_execution_provider: "Fallback auf nativen PDF-Text".to_string(),
+                    renderer_backend: "Native fallback (OCR skipped)".to_string(),
+                    ocr_execution_provider: "Fallback to native PDF text".to_string(),
                     total_time_ms: started.elapsed().as_millis() as u64,
                     render_time_ms: 0,
                     ocr_time_ms: 0,

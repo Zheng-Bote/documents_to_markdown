@@ -1,0 +1,24 @@
+documents_to_md
+Copyright 2026 Zheng-Bote
+
+This product includes software developed by third-party open source projects:
+
+-------------------------------------------------------------------------------
+anydoc
+Copyright (c) 2024 Mendable Inc. / Firecrawl (https://github.com/firecrawl/anydoc)
+Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+pdf-inspector
+Copyright (c) 2024 Mendable Inc. / Firecrawl (https://github.com/firecrawl/pdf-inspector)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+PaddleOCR / PP-OCRv6
+Copyright (c) 2020 PaddlePaddle Authors (https://github.com/PaddlePaddle/PaddleOCR)
+Licensed under the Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
+ONNX Runtime
+Copyright (c) Microsoft Corporation (https://github.com/microsoft/onnxruntime)
+Licensed under the MIT License.

@@ -105,7 +105,7 @@ impl fmt::Display for AcceleratorBackend {
                 arena_limit_bytes,
             } => write!(
                 f,
-                "NVIDIA CUDA ({gpu_name}, {} MB VRAM, Arena-Limit: {} MB)",
+                "NVIDIA CUDA ({gpu_name}, {} MB VRAM, Arena limit: {} MB)",
                 vram_mb,
                 arena_limit_bytes / (1024 * 1024)
             ),
@@ -401,18 +401,18 @@ impl HardwareOptimizationPlan {
                 "{:.1} GB Unified Memory Pool (GPU + Neural Engine)",
                 mb as f64 / 1024.0
             ),
-            (Some(mb), false) => format!("{:.1} GB dediziertes VRAM", mb as f64 / 1024.0),
-            (None, _) => "Kein dediziertes VRAM erkannt (Shared/CPU)".to_string(),
+            (Some(mb), false) => format!("{:.1} GB dedicated VRAM", mb as f64 / 1024.0),
+            (None, _) => "No dedicated VRAM detected (shared/CPU)".to_string(),
         };
 
         format!(
-            "Hardware-Profil:        {}\n\
-             CPU:                    {} ({} physische Kerne / {} Threads)\n\
-             SIMD-Befehlssatz:       {}\n\
-             Arbeitsspeicher (RAM):  {} GB gesamt ({} GB verfügbar)\n\
-             GPU / VRAM:             {}\n\
-             OCR-Beschleuniger:      {}\n\
-             PP-OCRv6 Tuning:        {} parallele Worker × {} Intra-Op-Threads | Batch-Chunk: {} Seiten | Render-DPI: {:.0} | 2560px-Detektor Preload: {}",
+            "Hardware Profile:        {}\n\
+             CPU:                     {} ({} physical cores / {} threads)\n\
+             SIMD Instruction Set:    {}\n\
+             Memory (RAM):            {} GB total ({} GB available)\n\
+             GPU / VRAM:              {}\n\
+             OCR Accelerator:         {}\n\
+             PP-OCRv6 Tuning:         {} parallel workers × {} intra-op threads | Batch chunk: {} pages | Render DPI: {:.0} | 2560px detector preload: {}",
             cap.profile_name,
             cap.cpu_brand,
             cap.physical_cores,
@@ -427,9 +427,9 @@ impl HardwareOptimizationPlan {
             self.page_chunk_size,
             self.default_render_dpi,
             if self.preload_escalated_detector {
-                "aktiv (RAM >= 32 GB)"
+                "active (RAM >= 32 GB)"
             } else {
-                "lazy (RAM-schonend)"
+                "lazy (memory-conserving)"
             }
         )
     }
