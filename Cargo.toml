@@ -1,0 +1,12 @@
+[package]
+name = "documents_to_md"
+version = "0.1.0"
+edition = "2024"
+description = "Konvertiert Dokumente (DOCX, ODT, XLSX, PPTX, EPUB, RTF, CSV, PDF u.a.) nach Markdown via anydoc"
+license = "MIT"
+
+[dependencies]
+anydoc = "0.2.5"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+walkdir = "2.5.1"
