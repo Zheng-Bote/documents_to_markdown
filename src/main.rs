@@ -1,3 +1,6 @@
+mod hardware;
+mod pdf_ocr;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +11,13 @@ use anydoc::Format;
 use clap::Parser;
 use walkdir::WalkDir;
 
-const VERSION_INFO: &str = concat!(env!("CARGO_PKG_VERSION"), " (anydoc 0.2.5)");
+use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
+use crate::pdf_ocr::{CliOcrMode, convert_pdf_hybrid};
+
+const VERSION_INFO: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (anydoc 0.2.5, pdf-inspector 1.27.1 + PP-OCRv6 SIMD)"
+);
 
 const AFTER_HELP_TEXT: &str = "\
 UNTERSTÜTZTE FORMATE & PRIORISIERUNG:
@@ -21,45 +30,51 @@ UNTERSTÜTZTE FORMATE & PRIORISIERUNG:
      xlsb > doc > xls > ppt > pps > pot
   3. Einfache Text-/Markup-Formate:
      rtf > csv
-  4. Fixes Seitenlayout (niedrigste Priorität):
+  4. Fixes Seitenlayout (niedrigste Priorität, mit Hybrid-OCR via pdf-inspector + PP-OCRv6):
      pdf
 
-  Hinweis: Schlägt die Konvertierung des besten Formats fehl (z. B. defekte Datei),
-  fällt das Programm automatisch auf das nächstbeste vorhandene Format zurück.
+HARDWARE-ADAPTIVE PDF- & PP-OCRv6-OPTIMIERUNG (SIMD / GPU / Neural Engine):
+  Für PDF-Dateien nutzt das Programm `pdf-inspector` kombiniert mit `PP-OCRv6` (ONNX):
+  - Seiten mit nativem Text werden direkt extrahiert (Millisekunden).
+  - Nur gescannte Seiten / Bildseiten (z. B. Seite 1 von 217) werden gerendert und via
+    PP-OCRv6 erkannt.
+  - Die Ausführung passt sich automatisch an die Hardware an (`--hw-info` zeigt Details):
+    * Intel/AMD + dedizierte GPU (z. B. 6 Cores, 64GB RAM, 8GB VRAM):
+      AVX2/AVX-512 SIMD + CUDA Execution Provider (VRAM-Arena auf 75% begrenzt).
+    * Apple Silicon M1..M4 (z. B. Mac Studio M1, 32GB Unified RAM):
+      ARM64 NEON SIMD + CoreML (CPU + GPU + 16-Core Neural Engine), 3 Worker × 3 Threads.
+    * Apple Silicon High-End (z. B. Mac Studio M5 Max, 64GB Unified RAM):
+      ARM64 NEON SIMD + CoreML (FP16-GPU + Neural Engine), 5-6 Worker, 24er Batch, 180 DPI.
 
 BEISPIELE:
-  Einzelne Datei konvertieren (erstellt bericht.md im selben Ordner):
-    documents_to_md bericht.docx
+  Erkannte Hardware, SIMD-Befehlssatz und PP-OCRv6-Optimierung anzeigen:
+    documents_to_md --hw-info
 
-  Einzelne Datei nach stdout konvertieren:
-    documents_to_md tabelle.xlsx --stdout
+  Ordner konvertieren (überspringt bestehende .md, nutzt Hybrid-OCR für PDFs):
+    documents_to_md data --skip-existing -o data/md/ -v
 
-  Ganzen Ordner (nicht-rekursiv) konvertieren:
-    documents_to_md ./dokumente -v
-
-  Ordner rekursiv in ein separates Zielverzeichnis konvertieren:
-    documents_to_md ./dokumente -r -o ./markdown_export -v
+  Einzelne PDF-Datei mit explizitem Hardware-Profil konvertieren:
+    documents_to_md handbuch.pdf --hw-profile mac-m5-max-64g -v
 
   Trockenlauf (zeigt nur an, welche Dateien/Formate gewählt würden):
     documents_to_md ./dokumente -r --dry-run";
 
-/// Konvertiert Dokumente mithilfe von `anydoc` in GitHub-Flavored Markdown.
+/// Konvertiert Dokumente mithilfe von `anydoc`, `pdf-inspector` und `PP-OCRv6` in GitHub-Flavored Markdown.
 #[derive(Parser, Debug)]
 #[command(
     name = "documents_to_md",
     version = VERSION_INFO,
     long_version = VERSION_INFO,
-    about = "Konvertiert Dokumente (DOCX, ODT, XLSX, PPTX, EPUB, RTF, CSV, PDF u.a.) nach Markdown",
-    long_about = "Konvertiert einzelne Dokumente oder ganze Ordner (optional rekursiv) mithilfe des `anydoc`-Crates in sauberes GitHub-Flavored Markdown.\n\nLiegt eine Datei im Quell-Ordner bereits in verschiedenen Formaten vor, wird automatisch das strukturell beste Input-Format genutzt.",
+    about = "Konvertiert Dokumente (DOCX, ODT, XLSX, PPTX, EPUB, RTF, CSV, PDF + PP-OCRv6) nach Markdown",
+    long_about = "Konvertiert einzelne Dokumente oder ganze Ordner (optional rekursiv) mithilfe von `anydoc`, `pdf-inspector` und hardware-beschleunigtem `PP-OCRv6` (SIMD / CoreML / CUDA) in sauberes GitHub-Flavored Markdown.\n\nLiegt eine Datei im Quell-Ordner bereits in verschiedenen Formaten vor, wird automatisch das strukturell beste Input-Format genutzt.",
     after_help = AFTER_HELP_TEXT,
-    arg_required_else_help = true,
     disable_help_flag = true,
     disable_version_flag = true
 )]
 struct Cli {
-    /// Eingabedatei oder Quell-Ordner
-    #[arg(value_name = "EINGABE")]
-    input: PathBuf,
+    /// Eingabedatei oder Quell-Ordner (optional bei `--hw-info`)
+    #[arg(value_name = "EINGABE", required_unless_present = "hw_info")]
+    input: Option<PathBuf>,
 
     /// Optionale Zieldatei (bei Einzeldatei) oder Ziel-Ordner (bei Ordner-Konvertierung).
     /// Standardmäßig wird `<dateiname>.md` direkt neben der Quelldatei erstellt.
@@ -82,7 +97,27 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate auf)
+    /// OCR-Modus für PDF-Dateien via pdf-inspector + PP-OCRv6 (`auto`, `force`, `off`)
+    #[arg(long, value_enum, default_value_t = CliOcrMode::Auto, value_name = "MODUS")]
+    ocr: CliOcrMode,
+
+    /// Optionale Render-Auflösung in DPI für PDF-OCR-Seiten (Standard: hardwareabhängig 150 oder 180 DPI)
+    #[arg(long, value_name = "DPI")]
+    ocr_dpi: Option<f32>,
+
+    /// Keine fehlenden PP-OCRv6 ONNX-Modelle aus dem Internet herunterladen (nur lokalen Cache nutzen)
+    #[arg(long)]
+    ocr_offline: bool,
+
+    /// Hardware-Profil für SIMD / Threading / GPU-Optimierung (`auto`, `intel-6c-64g-8vram`, `mac-m1-32g`, `mac-m5-max-64g`, `cpu-simd`)
+    #[arg(long, value_enum, default_value_t = HardwareProfilePreset::Auto, value_name = "PROFIL")]
+    hw_profile: HardwareProfilePreset,
+
+    /// Erkannte Computer-Hardware (CPU, SIMD, RAM, GPU/VRAM) und Optimierungsparameter anzeigen
+    #[arg(long)]
+    hw_info: bool,
+
+    /// Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
     #[arg(short, long)]
     verbose: bool,
 
@@ -90,22 +125,15 @@ struct Cli {
     #[arg(short = 'h', long = "help", action = clap::ArgAction::Help)]
     help: Option<bool>,
 
-    /// Programm- und anydoc-Version anzeigen
+    /// Programm-, anydoc- und pdf-inspector-Version anzeigen
     #[arg(short = 'V', long = "version", action = clap::ArgAction::Version)]
     version: Option<bool>,
 }
 
 /// Returns the quality priority score for a supported file extension (case-insensitive).
 /// Higher score means better semantic fidelity for Markdown conversion.
-///
-/// Priority tiers:
-/// 1. Modern XML / Structured formats (DOCX, ODT, EPUB, XLSX, ODS, PPTX, ODP) -> richest semantic structure
-/// 2. Binary / Legacy Office formats (XLSB, DOC, XLS, PPT) -> structured binary containers
-/// 3. Simple text/markup formats (RTF, CSV) -> flat or limited structural metadata
-/// 4. Fixed-layout formats (PDF) -> requires layout reconstruction / heuristics, loses native DOM
 pub fn extension_priority(ext: &str) -> Option<u8> {
     let ext_lower = ext.to_ascii_lowercase();
-    // Ensure `anydoc` actually supports this extension
     Format::from_extension(&ext_lower)?;
 
     let score = match ext_lower.as_str() {
@@ -135,10 +163,9 @@ pub fn extension_priority(ext: &str) -> Option<u8> {
         "rtf" => 65,
         "csv" => 60,
 
-        // Tier 4: Fixed-layout / Print Format
+        // Tier 4: Fixed-layout / Print Format (with hybrid pdf-inspector + PP-OCRv6 support)
         "pdf" => 10,
 
-        // Fallback if anydoc adds new extensions in the future
         _ => 50,
     };
     Some(score)
@@ -154,11 +181,8 @@ pub fn path_priority(path: &Path) -> Option<u8> {
 /// ordered from best format (index 0) to lowest priority format.
 #[derive(Debug, Clone)]
 pub struct CandidateGroup {
-    /// Directory containing the files
     pub parent_dir: PathBuf,
-    /// Base file name without extension
     pub stem: String,
-    /// Candidate files sorted descending by format priority (best first)
     pub candidates: Vec<(PathBuf, u8)>,
 }
 
@@ -177,9 +201,6 @@ impl CandidateGroup {
 /// candidates by format quality (highest priority first).
 pub fn collect_candidate_groups(dir: &Path, recursive: bool) -> Result<Vec<CandidateGroup>> {
     let max_depth = if recursive { usize::MAX } else { 1 };
-
-    // Key: (parent_directory, lowercase_stem_for_grouping_or_exact_stem)
-    // Using exact OsString stem (converted to String lossily) per directory.
     let mut grouped: BTreeMap<(PathBuf, String), Vec<(PathBuf, u8)>> = BTreeMap::new();
 
     for entry in WalkDir::new(dir)
@@ -216,7 +237,6 @@ pub fn collect_candidate_groups(dir: &Path, recursive: bool) -> Result<Vec<Candi
 
     let mut result = Vec::with_capacity(grouped.len());
     for ((parent_dir, stem), mut candidates) in grouped {
-        // Sort descending by priority; tie-break deterministically by file name
         candidates.sort_by(|(path_a, prio_a), (path_b, prio_b)| {
             prio_b.cmp(prio_a).then_with(|| path_a.cmp(path_b))
         });
@@ -231,7 +251,6 @@ pub fn collect_candidate_groups(dir: &Path, recursive: bool) -> Result<Vec<Candi
     Ok(result)
 }
 
-/// Determines the output Markdown file path for a given candidate group in directory mode.
 fn resolve_dir_output_path(
     base_input_dir: &Path,
     output_dir: Option<&Path>,
@@ -250,10 +269,97 @@ fn resolve_dir_output_path(
     }
 }
 
-/// Converts a single file and writes it to `target_path` (or stdout).
-fn convert_single_file(cli: &Cli, input_file: &Path) -> Result<()> {
+/// Converts a single document path to Markdown, using `pdf-inspector` + hardware-optimized
+/// `PP-OCRv6` for PDFs that require OCR on one or more pages.
+fn convert_document_to_markdown(
+    path: &Path,
+    cli: &Cli,
+    plan: &HardwareOptimizationPlan,
+) -> Result<String> {
+    let is_pdf = Format::from_path(path) == Some(Format::Pdf);
+
+    if is_pdf {
+        // Fast native path first unless --ocr force is set
+        if cli.ocr == CliOcrMode::Auto {
+            match anydoc::to_markdown(path) {
+                Ok(md) => return Ok(md),
+                Err(anydoc::ConvertError::NeedsOcr { pages, page_count }) => {
+                    if cli.verbose {
+                        eprintln!(
+                            "Info: PDF {} benötigt OCR auf {} von {} Seite(n) ({:?}) -> starte pdf-inspector + PP-OCRv6...",
+                            path.display(),
+                            pages.len(),
+                            page_count,
+                            pages
+                        );
+                    }
+                }
+                Err(err) => {
+                    // For other errors, still attempt pdf-inspector hybrid pipeline before giving up
+                    if cli.verbose {
+                        eprintln!(
+                            "Hinweis: Standard-PDF-Extraktion meldete '{err}', versuche Hybrid-OCR-Pipeline..."
+                        );
+                    }
+                }
+            }
+        }
+
+        let report = convert_pdf_hybrid(
+            path,
+            plan,
+            cli.ocr,
+            cli.ocr_dpi,
+            cli.ocr_offline,
+            cli.verbose,
+        )?;
+        if cli.verbose || !report.pages_routed_to_ocr.is_empty() {
+            eprintln!(
+                "PDF-Hybrid-Pipeline ({}): {} Seiten gesamt, {} OCR-Kandidaten ({:?}), {} via PP-OCRv6 erkannt (Renderer: {}, EP: {}, Dauer: {} ms [Render: {} ms, OCR: {} ms])",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                report.page_count,
+                report.pages_needing_ocr.len(),
+                report.pages_needing_ocr,
+                report.pages_routed_to_ocr.len(),
+                report.renderer_backend,
+                report.ocr_execution_provider,
+                report.total_time_ms,
+                report.render_time_ms,
+                report.ocr_time_ms
+            );
+        }
+        return Ok(report.markdown);
+    }
+
+    // Non-PDF documents (DOCX, EPUB, ODT, XLSX, PPTX, RTF, CSV, ...)
+    match anydoc::to_markdown(path) {
+        Ok(md) => Ok(md),
+        Err(anydoc::ConvertError::NeedsOcr { .. }) => {
+            // In case a PDF file had a non-standard extension
+            let report = convert_pdf_hybrid(
+                path,
+                plan,
+                cli.ocr,
+                cli.ocr_dpi,
+                cli.ocr_offline,
+                cli.verbose,
+            )?;
+            Ok(report.markdown)
+        }
+        Err(err) => Err(err).with_context(|| format!("Fehler beim Konvertieren von {}", path.display())),
+    }
+}
+
+fn convert_single_file(
+    cli: &Cli,
+    input_file: &Path,
+    plan: &HardwareOptimizationPlan,
+) -> Result<()> {
     if !input_file.is_file() {
-        bail!("Eingabepfad ist keine reguläre Datei: {}", input_file.display());
+        bail!(
+            "Eingabepfad ist keine reguläre Datei: {}",
+            input_file.display()
+        );
     }
 
     if path_priority(input_file).is_none() {
@@ -265,11 +371,13 @@ fn convert_single_file(cli: &Cli, input_file: &Path) -> Result<()> {
 
     if cli.stdout {
         if cli.dry_run {
-            println!("[DRY-RUN] Würde {} nach stdout konvertieren", input_file.display());
+            println!(
+                "[DRY-RUN] Würde {} nach stdout konvertieren",
+                input_file.display()
+            );
             return Ok(());
         }
-        let markdown = anydoc::to_markdown(input_file)
-            .with_context(|| format!("Fehler beim Konvertieren von {}", input_file.display()))?;
+        let markdown = convert_document_to_markdown(input_file, cli, plan)?;
         print!("{markdown}");
         return Ok(());
     }
@@ -309,19 +417,24 @@ fn convert_single_file(cli: &Cli, input_file: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let markdown = anydoc::to_markdown(input_file)
-        .with_context(|| format!("Fehler beim Konvertieren von {}", input_file.display()))?;
+    let markdown = convert_document_to_markdown(input_file, cli, plan)?;
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).with_context(|| {
-            format!("Konnte Zielverzeichnis {} nicht erstellen", parent.display())
+            format!(
+                "Konnte Zielverzeichnis {} nicht erstellen",
+                parent.display()
+            )
         })?;
     }
 
     fs::write(&output_path, markdown).with_context(|| {
-        format!("Konnte Markdown-Datei {} nicht schreiben", output_path.display())
+        format!(
+            "Konnte Markdown-Datei {} nicht schreiben",
+            output_path.display()
+        )
     })?;
 
     println!(
@@ -333,12 +446,15 @@ fn convert_single_file(cli: &Cli, input_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Converts all supported documents in a directory, selecting the highest-priority format
-/// when a document exists in multiple formats. If the highest-priority format fails to parse,
-/// automatically attempts fallback formats in priority order.
-fn convert_directory(cli: &Cli, input_dir: &Path) -> Result<bool> {
+fn convert_directory(
+    cli: &Cli,
+    input_dir: &Path,
+    plan: &HardwareOptimizationPlan,
+) -> Result<bool> {
     if cli.stdout {
-        bail!("--stdout kann nur bei einer einzelnen Datei verwendet werden, nicht bei einem Ordner.");
+        bail!(
+            "--stdout kann nur bei einer einzelnen Datei verwendet werden, nicht bei einem Ordner."
+        );
     }
 
     let groups = collect_candidate_groups(input_dir, cli.recursive)?;
@@ -404,13 +520,13 @@ fn convert_directory(cli: &Cli, input_dir: &Path) -> Result<bool> {
             continue;
         }
 
-        // Try candidates in priority order (best format first; fallback if corrupted/NeedsOcr)
+        // Try candidates in priority order (best format first; fallback if corrupted)
         let mut last_err = None;
         let mut chosen_source = None;
         let mut markdown_out = None;
 
         for (idx, (candidate_path, _prio)) in group.candidates.iter().enumerate() {
-            match anydoc::to_markdown(candidate_path) {
+            match convert_document_to_markdown(candidate_path, cli, plan) {
                 Ok(md) => {
                     if idx > 0 {
                         eprintln!(
@@ -424,7 +540,7 @@ fn convert_directory(cli: &Cli, input_dir: &Path) -> Result<bool> {
                 }
                 Err(err) => {
                     eprintln!(
-                        "Warnung: Konvertierung von {} fehlgeschlagen: {err}",
+                        "Warnung: Konvertierung von {} fehlgeschlagen: {err:#}",
                         candidate_path.display()
                     );
                     last_err = Some(err);
@@ -436,7 +552,7 @@ fn convert_directory(cli: &Cli, input_dir: &Path) -> Result<bool> {
             error_count += 1;
             if let Some(err) = last_err {
                 eprintln!(
-                    "Fehler: Konnte kein Format für '{}' in {} konvertieren (letzter Fehler: {err})",
+                    "Fehler: Konnte kein Format für '{}' in {} konvertieren (letzter Fehler: {err:#})",
                     group.stem,
                     group.parent_dir.display()
                 );
@@ -484,15 +600,34 @@ fn convert_directory(cli: &Cli, input_dir: &Path) -> Result<bool> {
 
 fn run() -> Result<bool> {
     let cli = Cli::parse();
+    let plan = HardwareOptimizationPlan::from_preset(cli.hw_profile);
 
-    if !cli.input.exists() {
-        bail!("Eingabepfad existiert nicht: {}", cli.input.display());
+    // Configure global Rayon thread pool according to hardware plan
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(plan.rayon_threads)
+        .build_global();
+
+    if cli.hw_info || cli.verbose {
+        println!("=== Hardware- & SIMD-Optimierungsprofil ===");
+        println!("{}", plan.format_summary());
+        println!("===========================================");
+        if cli.hw_info && cli.input.is_none() {
+            return Ok(true);
+        }
     }
 
-    if cli.input.is_dir() {
-        convert_directory(&cli, &cli.input)
+    let Some(input) = &cli.input else {
+        bail!("Kein Eingabepfad angegeben. Nutze --help für Hilfe.");
+    };
+
+    if !input.exists() {
+        bail!("Eingabepfad existiert nicht: {}", input.display());
+    }
+
+    if input.is_dir() {
+        convert_directory(&cli, input, &plan)
     } else {
-        convert_single_file(&cli, &cli.input)?;
+        convert_single_file(&cli, input, &plan)?;
         Ok(true)
     }
 }
@@ -516,7 +651,6 @@ mod tests {
 
     #[test]
     fn test_format_priority_order() {
-        // Modern structured formats beat legacy binary formats, which beat RTF/CSV, which beat PDF
         assert!(extension_priority("docx").unwrap() > extension_priority("odt").unwrap());
         assert!(extension_priority("odt").unwrap() > extension_priority("doc").unwrap());
         assert!(extension_priority("doc").unwrap() > extension_priority("rtf").unwrap());
@@ -532,7 +666,6 @@ mod tests {
         assert!(extension_priority("odp").unwrap() > extension_priority("ppt").unwrap());
         assert!(extension_priority("ppt").unwrap() > extension_priority("pdf").unwrap());
 
-        // Unsupported extensions return None
         assert!(extension_priority("md").is_none());
         assert!(extension_priority("txt").is_none());
         assert!(extension_priority("png").is_none());
@@ -547,22 +680,18 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(temp_dir.join("sub"))?;
 
-        // Create multiple formats of "report" in root dir
         File::create(temp_dir.join("report.pdf"))?;
         File::create(temp_dir.join("report.doc"))?;
         File::create(temp_dir.join("report.docx"))?;
         File::create(temp_dir.join("report.rtf"))?;
 
-        // Create multiple formats of "data" in root dir
         File::create(temp_dir.join("data.csv"))?;
         File::create(temp_dir.join("data.xlsx"))?;
         File::create(temp_dir.join("data.pdf"))?;
 
-        // Create a file in subdirectory
         File::create(temp_dir.join("sub").join("notes.odt"))?;
         File::create(temp_dir.join("sub").join("notes.pdf"))?;
 
-        // Non-recursive should only find "data" and "report"
         let non_rec_groups = collect_candidate_groups(&temp_dir, false)?;
         assert_eq!(non_rec_groups.len(), 2);
 
@@ -580,7 +709,6 @@ mod tests {
         );
         assert_eq!(report_group.candidates.len(), 4);
 
-        // Recursive should find 3 groups ("data", "report", and "sub/notes")
         let rec_groups = collect_candidate_groups(&temp_dir, true)?;
         assert_eq!(rec_groups.len(), 3);
         let notes_group = rec_groups.iter().find(|g| g.stem == "notes").unwrap();
@@ -602,23 +730,28 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir)?;
 
-        // Write an invalid/empty .xlsx (higher priority) and a valid .csv (lower priority)
         File::create(temp_dir.join("table.xlsx"))?.write_all(b"not a valid zip/xlsx")?;
         File::create(temp_dir.join("table.csv"))?.write_all(b"Name,Role\nAlice,Engineer\n")?;
 
         let cli = Cli {
-            input: temp_dir.clone(),
+            input: Some(temp_dir.clone()),
             output: None,
             recursive: false,
             stdout: false,
             skip_existing: false,
             dry_run: false,
+            ocr: CliOcrMode::Auto,
+            ocr_dpi: None,
+            ocr_offline: true,
+            hw_profile: HardwareProfilePreset::Auto,
+            hw_info: false,
             verbose: true,
             help: None,
             version: None,
         };
+        let plan = HardwareOptimizationPlan::from_preset(cli.hw_profile);
 
-        let success = convert_directory(&cli, &temp_dir)?;
+        let success = convert_directory(&cli, &temp_dir, &plan)?;
         assert!(success);
 
         let md_path = temp_dir.join("table.md");
@@ -641,10 +774,13 @@ mod tests {
         let version_out = cmd.render_version();
         assert!(version_out.contains(env!("CARGO_PKG_VERSION")));
         assert!(version_out.contains("anydoc"));
+        assert!(version_out.contains("PP-OCRv6"));
 
         let help_out = cmd.render_long_help().to_string();
         assert!(help_out.contains("UNTERSTÜTZTE FORMATE & PRIORISIERUNG"));
-        assert!(help_out.contains("BEISPIELE"));
+        assert!(help_out.contains("HARDWARE-ADAPTIVE PDF- & PP-OCRv6-OPTIMIERUNG"));
+        assert!(help_out.contains("--hw-profile"));
+        assert!(help_out.contains("--ocr"));
         assert!(help_out.contains("--version"));
         assert!(help_out.contains("--help"));
     }

@@ -1,0 +1,102 @@
+# documents_to_md
+
+[English](README.md) | **Deutsch**
+
+Ein schnelles, hardware-adaptives Rust CLI-Programm für **macOS** und **Linux**, das Dokumente verschiedenster Formate mithilfe von [`anydoc`](https://github.com/firecrawl/anydoc), [`pdf-inspector`](https://github.com/firecrawl/pdf-inspector) und **PP-OCRv6** (`oar-ocr` / ONNX Runtime + SIMD) lokal in sauberes **GitHub-Flavored Markdown** konvertiert.
+
+## Features
+
+- **Einzeldatei- oder Ordner-Konvertierung:** Verarbeitet eine einzelne Datei oder einen gesamten Ordner (optional rekursiv mit `-r`).
+- **Intelligente Format-Priorisierung:** Liegt ein Dokument im selben Quell-Ordner in mehreren Formaten vor (z. B. `Local_AI_Search_Engine.epub` und `Local_AI_Search_Engine.pdf`), wird automatisch das strukturell beste Format (`.epub`) ausgewählt und das redundante Format übersprungen.
+- **Hybride PDF-Extraktion & selektives PP-OCRv6 (`pdf-inspector` + `PP-OCRv6`):**
+  - PDF-Seiten mit nativem Text werden direkt in Millisekunden extrahiert.
+  - Nur Seiten, die tatsächlich OCR benötigen (z. B. `page 1 of 217 needs OCR` bei einem Buch-Cover oder gescannte Seiten), werden gerendert und über das **PP-OCRv6** ONNX-Modell erkannt und nahtlos mit den nativen Seiten zusammengeführt.
+- **Multi-Backend PDF-Renderer (Zero-Config auf macOS & Linux):**
+  1. `PDFium` (falls `libpdfium.dylib` / `libpdfium.so` vorhanden ist)
+  2. **macOS Native `CoreGraphics` / `Quartz2D`** (`CGPDFDocument` + `CGBitmapContext` + **ARM64 NEON SIMD** RGBA→RGB-Konvertierung – funktioniert auf jedem Mac sofort ohne Zusatz-Bibliotheken!)
+  3. **Pure-Rust `lopdf` XObject-Extractor** (extrahiert eingebettete Rasterbilder direkt in Rust)
+- **Hardware-Adaptive Optimierung & SIMD:**
+  Erkennt beim Start automatisch CPU-Architektur, Kernanzahl, **SIMD-Befehlssatz** (`ARM64 NEON`, `x86_64 AVX-512`, `AVX2+FMA`, `SSE4.1`), System-RAM sowie GPU/VRAM und passt Worker-Parallelität, ONNX Execution Provider (`CoreML`, `CUDA`, `OpenVINO`, `Level-3 SIMD CPU`), Batch-Größen und Render-DPI automatisch an.
+
+---
+
+## Hardware-Adaptive Profile & SIMD-Optimierung
+
+Mit `--hw-info` lässt sich die erkannte Hardware und der berechnete Ausführungsplan anzeigen. Über `--hw-profile <PROFIL>` kann zudem jedes Referenz-Profil gezielt ausgewählt oder simuliert werden:
+
+| Hardware-Profil (`--hw-profile`) | Erkannte Architektur & SIMD | ONNX Execution Provider | PP-OCRv6 Tuning (Worker / Threads / Batch / DPI) |
+| :--- | :--- | :--- | :--- |
+| **`intel-6c-64g-8vram`**<br>*(z. B. Intel CPU 6 Cores, 64GB RAM, 8GB VRAM)* | `x86_64 AVX2 + FMA` oder `AVX-512` | **NVIDIA CUDA** (VRAM-Arena auf 6 GB begrenzt, `ConvAlgo::Default`) + SIMD-CPU Fallback | **2 Worker × 3 Intra-Threads** (6 Kerne ausgelastet), 16 Seiten Batch-Chunk, 150 DPI, 2560px-Detektor Preload aktiv |
+| **`mac-m1-32g`**<br>*(z. B. Mac Studio M1, 10 Cores, 32GB RAM)* | `ARM64 NEON (128-bit ASIMD)` | **Apple CoreML** (`MLProgram`, CPU + GPU + 16-Core Neural Engine, FP16) + NEON SIMD | **3 Worker × 3 Intra-Threads** (1 Kern frei für Quartz2D-Rendering), 12 Seiten Batch-Chunk, 150 DPI, 2560px-Detektor Preload aktiv |
+| **`mac-m5-max-64g`**<br>*(z. B. Mac Studio M5 Max, 16 Cores, 64GB RAM)* | `ARM64 NEON (128-bit ASIMD)` | **Apple CoreML** (`MLProgram`, CPU + 40-Core GPU + Neural Engine, FP16) + NEON SIMD | **5 Worker × 3 Intra-Threads**, 24 Seiten Batch-Chunk, **180 DPI** High-Res Rendering, 2560px-Detektor Preload aktiv |
+| **`cpu-simd`** | `NEON` / `AVX-512` / `AVX2` / `SSE4.1` | **ONNX Runtime Level-3 Native SIMD CPU** | 1–4 Worker (abhängig von Kernanzahl & RAM), SIMD-Ink-Density Vorfilter |
+
+### Eingesetzte SIMD-Optimierungen
+1. **Pixel-Konvertierung (`rgba_to_rgb_simd`):** Nutzt auf Apple Silicon / ARM64 native `vld4q_u8`- und `vst3q_u8`-NEON-Intrinsics (16 Pixel = 64 Bytes pro Takt de-interleaved) und auf `x86_64` `_mm_shuffle_epi8` (SSSE3/AVX2).
+2. **SIMD Ink-Density Pre-Filter (`has_meaningful_foreground_ink_simd`):** Prüft gerenderte Seiten per Vektor-Vergleich (`vcpltq_u8` + `vaddvq_u8`) in `< 0.1 ms` auf Vordergrund-Tinte und überspringt leere Seiten ohne teure Neuronalnetz-Inferenz.
+3. **PP-OCRv6 Tensor-Normalisierung (`oar-ocr` `simd`):** Nutzt `multiversion` + `wide` SIMD für Bild-Resizing und Tensor-Vorverarbeitung.
+
+---
+
+## Format-Priorisierung
+
+Wenn im selben Ordner mehrere Dateien denselben Basisnamen (`file_stem`) besitzen, wählt `documents_to_md` das Format mit der höchsten semantischen Strukturqualität:
+
+| Stufe | Kategorie | Dateiformate (absteigend nach Priorität) | Begründung |
+| :--- | :--- | :--- | :--- |
+| **1 (Beste)** | Moderne XML- & Open-Standards | `docx`, `docm`, `odt`, `epub`, `xlsx`, `xlsm`, `ods`, `pptx`, `pptm`, `ppsx`, `ppsm`, `odp` | Volle semantische Struktur (Überschriften, Tabellen, Listen, Links, Metadaten) |
+| **2** | Binäre / Legacy Office-Formate | `xlsb`, `doc`, `xls`, `ppt`, `pps`, `pot` | Strukturierte Binärcontainer (OLE / BIFF) |
+| **3** | Einfache Text-/Markup-Formate | `rtf`, `csv` | Eingeschränkte Struktur- bzw. Formatierungsmetadaten |
+| **4 (Niedrigste)** | Fixes Seitenlayout | `pdf` | Hybrid-Verarbeitung über `pdf-inspector` + `PP-OCRv6` |
+
+---
+
+## Installation & Build
+
+```bash
+# Optional auf macOS für lokales PP-OCRv6 (falls noch nicht installiert):
+brew install onnxruntime
+
+# Release-Binary mit nativer CPU-SIMD-Optimierung kompilieren:
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+---
+
+## Verwendung
+
+```text
+Usage: documents_to_md [OPTIONS] [EINGABE]
+
+Arguments:
+  [EINGABE]  Eingabedatei oder Quell-Ordner (optional bei `--hw-info`)
+
+Options:
+  -o, --output <AUSGABE>     Optionale Zieldatei (bei Einzeldatei) oder Ziel-Ordner (bei Ordner-Konvertierung)
+  -r, --recursive            Ordner rekursiv inklusive aller Unterverzeichnisse durchsuchen
+      --stdout               Markdown direkt auf der Standardausgabe (stdout) ausgeben (nur für Einzeldateien)
+      --skip-existing        Konvertierung überspringen, falls die `.md`-Zieldatei bereits existiert
+      --dry-run              Trockenlauf: Zeigt an, welche Dateien konvertiert und welche Formate übersprungen würden
+      --ocr <MODUS>          OCR-Modus für PDF-Dateien via pdf-inspector + PP-OCRv6 [default: auto] [possible values: auto, force, off]
+      --ocr-dpi <DPI>        Optionale Render-Auflösung in DPI für PDF-OCR-Seiten (Standard: hardwareabhängig 150 oder 180 DPI)
+      --ocr-offline          Keine fehlenden PP-OCRv6 ONNX-Modelle aus dem Internet herunterladen
+      --hw-profile <PROFIL>  Hardware-Profil für SIMD / Threading / GPU-Optimierung [default: auto]
+                             [possible values: auto, intel-6c-64g-8vram, mac-m1-32g, mac-m5-max-64g, cpu-simd]
+      --hw-info              Erkannte Computer-Hardware (CPU, SIMD, RAM, GPU/VRAM) und Optimierungsparameter anzeigen
+  -v, --verbose              Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
+  -h, --help                 Hilfe anzeigen (Kurzübersicht mit `-h`, ausführliche Hilfe mit `--help`)
+  -V, --version              Programm-, anydoc- und pdf-inspector-Version anzeigen
+```
+
+### Beispiele
+
+```bash
+# 1. Erkannte Hardware & SIMD-Konfiguration anzeigen
+./target/release/documents_to_md --hw-info
+
+# 2. Ordner konvertieren (inkl. Hybrid-OCR für PDFs wie The_Ollama_Assistant_Handbook.pdf)
+./target/release/documents_to_md data --skip-existing -o data/md/ -v
+
+# 3. Bestimmtes Hardware-Profil testen/erzwingen
+./target/release/documents_to_md data -o data/md/ --hw-profile mac-m5-max-64g -v
+```
