@@ -102,6 +102,8 @@ make macos-dmg
 make install
 ```
 
+On macOS, `DocumentsToMd.app` ships with a custom app icon and an interactive Finder dialog allowing you to pick a single file or folder, choose between skipping existing `.md` files (`--skip-existing`) or updating bodies while preserving curated YAML frontmatter (`--preserve-frontmatter`), and enable recursive subfolder conversion (`-r`). Drag-and-drop and CLI argument forwarding remain supported.
+
 ---
 
 ## CLI Usage

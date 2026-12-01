@@ -77,36 +77,11 @@ macos-app: build
 	@cp "$(RELEASE_BIN)" "$(APP_MACOS)/$(APP_NAME)-bin"
 	@chmod +x "$(APP_MACOS)/$(APP_NAME)-bin"
 	@cp templates/entity.md "$(APP_RES)/templates/entity.md" 2>/dev/null || true
-	@printf '%s\n' \
-		'#!/usr/bin/env bash' \
-		'set -euo pipefail' \
-		'DIR="$$(cd "$$(dirname "$${BASH_SOURCE[0]}")" && pwd)"' \
-		'BIN="$$DIR/$(APP_NAME)-bin"' \
-		'export PATH="/opt/homebrew/bin:/usr/local/bin:$$PATH"' \
-		'' \
-		'# If files/folders are passed as arguments (e.g. CLI or drag-and-drop), convert them directly' \
-		'if [ "$$#" -gt 0 ]; then' \
-		'    exec "$$BIN" "$$@"' \
-		'fi' \
-		'' \
-		'# If double-clicked in Finder without arguments, ask user to select a folder or file via macOS dialog' \
-		'if command -v osascript >/dev/null 2>&1; then' \
-		'    CHOICE=$$(osascript -e '\''display dialog "Convert documents to Markdown with $(APP_NAME) v$(VERSION):" buttons {"Cancel", "Hardware Info", "Select Folder / File"} default button "Select Folder / File" with title "$(BUNDLE_NAME)"'\'' 2>/dev/null || true)' \
-		'    if [[ "$$CHOICE" == *"Hardware Info"* ]]; then' \
-		'        INFO=$$("$$BIN" --hw-info 2>&1)' \
-		'        osascript -e "display dialog \"$$INFO\" buttons {\"OK\"} default button \"OK\" with title \"$(BUNDLE_NAME) - Hardware Info\"" >/dev/null 2>&1 || true' \
-		'        exit 0' \
-		'    elif [[ "$$CHOICE" == *"Select Folder / File"* ]]; then' \
-		'        TARGET_PATH=$$(osascript -e '\''POSIX path of (choose folder with prompt "Select a folder to convert documents to Markdown:")'\'' 2>/dev/null || true)' \
-		'        if [ -n "$$TARGET_PATH" ]; then' \
-		'            OUT=$$("$$BIN" "$$TARGET_PATH" --skip-existing 2>&1 || true)' \
-		'            osascript -e "display notification \"Conversion finished\" with title \"$(BUNDLE_NAME)\"" >/dev/null 2>&1 || true' \
-		'            osascript -e "display dialog \"$$OUT\" buttons {\"OK\"} default button \"OK\" with title \"$(BUNDLE_NAME) - Result\"" >/dev/null 2>&1 || true' \
-		'        fi' \
-		'        exit 0' \
-		'    fi' \
-		'fi' \
-		> "$(APP_MACOS)/$(BUNDLE_NAME)"
+	@cp assets/$(BUNDLE_NAME).icns "$(APP_RES)/$(BUNDLE_NAME).icns"
+	@sed -e 's|@APP_NAME@|$(APP_NAME)|g' \
+		-e 's|@BUNDLE_NAME@|$(BUNDLE_NAME)|g' \
+		-e 's|@VERSION@|$(VERSION)|g' \
+		assets/macos-launcher.sh > "$(APP_MACOS)/$(BUNDLE_NAME)"
 	@chmod +x "$(APP_MACOS)/$(BUNDLE_NAME)"
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
@@ -126,6 +101,8 @@ macos-app: build
 		'    <key>CFBundlePackageType</key>' \
 		'    <string>APPL</string>' \
 		'    <key>CFBundleExecutable</key>' \
+		'    <string>$(BUNDLE_NAME)</string>' \
+		'    <key>CFBundleIconFile</key>' \
 		'    <string>$(BUNDLE_NAME)</string>' \
 		'    <key>LSMinimumSystemVersion</key>' \
 		'    <string>12.0</string>' \
