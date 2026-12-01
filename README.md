@@ -52,6 +52,38 @@ When multiple files in the same directory share the same base name (`file_stem`)
 
 ---
 
+## Obsidian YAML Frontmatter & Templates
+
+By default, every converted Markdown document begins with a structured YAML frontmatter block matching the bundled reference template [`templates/entity.md`](templates/entity.md):
+
+```yaml
+---
+type: Reference
+title: "Local_AI_Search_Engine"
+description: "A practical guide to indexing, embedding and searching documents with open-source AI."
+status: ""
+notebook: "data"
+tags: [search-engine, local-ai, document, embedding-model, vector-database]
+uses: []
+depends_on: []
+contains: []
+references: []
+adr: []
+relation: []
+source: "data/Local_AI_Search_Engine.epub"
+api: ""
+creation date: 2026-12-01 14:25
+modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
+---
+```
+
+- **Offline Metadata & Heuristics:** Reads embedded metadata from PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`), and EPUB (`.opf`), falling back to pure-Rust heuristics (with PDF line-wrap de-hyphenation, DE/EN intro-prefix filtering, and weighted heading/title bigram tag extraction).
+- **Safe Re-Conversion (`--preserve-frontmatter`):** Retains your existing manually curated YAML frontmatter verbatim when updating the converted Markdown body below it.
+- **Flexible `source` Linking (`--source-format`):** Choose between `relative` (default), `wikilink` (optionally vault-relative via `--vault-root`), RFC 3986 percent-encoded `file-uri`, or `absolute`.
+- **Custom Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** Copy and customize [`templates/entity.md`](templates/entity.md) to add your own YAML properties; comments and template body text below `---` are stripped automatically.
+
+---
+
 ## Installation & Build
 
 ```bash
@@ -61,8 +93,13 @@ brew install onnxruntime
 # Compile release binary with native CPU/SIMD optimizations:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 
-# The compiled binary is located at:
-./target/release/documents_to_md
+# Or build via Makefile (release binary + macOS .app bundle + drag-and-drop .dmg):
+make build
+make macos-app
+make macos-dmg
+
+# Install CLI binary (~/.local/bin) and macOS App (~/Applications) without sudo:
+make install
 ```
 
 ---
@@ -119,4 +156,15 @@ Options:
 
 # 4. Convert a single file directly to stdout
 ./target/release/documents_to_md spreadsheet.xlsx --stdout
+
+# 5. Re-convert an updated document while preserving curated Obsidian frontmatter
+./target/release/documents_to_md handbook.pdf --preserve-frontmatter
+
+# 6. Convert with Obsidian wikilink source paths and a custom frontmatter template
+./target/release/documents_to_md ./vault/docs -r \
+  --source-format wikilink --vault-root ./vault \
+  --frontmatter-template templates/entity.md
+
+# 7. Convert without YAML frontmatter
+./target/release/documents_to_md report.docx --no-frontmatter
 ```

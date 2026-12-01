@@ -52,6 +52,38 @@ Wenn im selben Ordner mehrere Dateien denselben Basisnamen (`file_stem`) besitze
 
 ---
 
+## Obsidian-YAML-Frontmatter & Templates
+
+Standardmäßig beginnt jede konvertierte Markdown-Datei mit einem strukturierten YAML-Frontmatter auf Basis der mitgelieferten Standard-Vorlage [`templates/entity.md`](templates/entity.md):
+
+```yaml
+---
+type: Reference
+title: "Local_AI_Search_Engine"
+description: "A practical guide to indexing, embedding and searching documents with open-source AI."
+status: ""
+notebook: "data"
+tags: [search-engine, local-ai, document, embedding-model, vector-database]
+uses: []
+depends_on: []
+contains: []
+references: []
+adr: []
+relation: []
+source: "data/Local_AI_Search_Engine.epub"
+api: ""
+creation date: 2026-12-01 14:25
+modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
+---
+```
+
+- **Offline-Metadaten & Heuristiken:** Liest eingebettete Dokument-Metadaten aus PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`) und EPUB (`.opf`) und nutzt als Fallback Pure-Rust-Heuristiken (inkl. PDF-De-Hyphenation, DE/EN-Vorspann-Filterung und gewichteter Überschriften-/Titel-Bigramm-Tag-Extraktion).
+- **Sichere Re-Konvertierung (`--preserve-frontmatter`):** Behält manuell gepflegtes YAML-Frontmatter unverändert bei und aktualisiert nur den Markdown-Inhalt darunter.
+- **Flexibles `source`-Format (`--source-format`):** Wahl zwischen `relative` (Standard), `wikilink` (optional Vault-relativ über `--vault-root`), RFC-3986-kodierter `file-uri` oder `absolute`.
+- **Eigene Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** [`templates/entity.md`](templates/entity.md) kopieren und beliebig um eigene Properties erweitern; Kommentare sowie Template-Body unterhalb von `---` werden automatisch entfernt.
+
+---
+
 ## Installation & Build
 
 ```bash
@@ -60,6 +92,14 @@ brew install onnxruntime
 
 # Release-Binary mit nativer CPU-SIMD-Optimierung kompilieren:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
+
+# Oder über das Makefile bauen (Release-Binary + macOS .app-Bundle + Drag-and-Drop .dmg):
+make build
+make macos-app
+make macos-dmg
+
+# CLI-Binary (~/.local/bin) und macOS-App (~/Applications) ohne sudo installieren:
+make install
 ```
 
 ---
@@ -113,4 +153,15 @@ Options:
 
 # 3. Bestimmtes Hardware-Profil testen/erzwingen
 ./target/release/documents_to_md data -o data/md/ --hw-profile mac-m5-max-64g -v
+
+# 4. Aktualisiertes Dokument neu konvertieren und gepflegtes Frontmatter erhalten
+./target/release/documents_to_md handbook.pdf --preserve-frontmatter
+
+# 5. Mit Obsidian-Wikilinks und eigener Frontmatter-Vorlage konvertieren
+./target/release/documents_to_md ./vault/docs -r \
+  --source-format wikilink --vault-root ./vault \
+  --frontmatter-template templates/entity.md
+
+# 6. Konvertierung ohne YAML-Frontmatter
+./target/release/documents_to_md report.docx --no-frontmatter
 ```

@@ -2943,4 +2943,27 @@ Body boilerplate that must be ignored.
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
+
+    #[test]
+    fn test_bundled_repo_entity_template_matches_builtin_schema() -> anyhow::Result<()> {
+        let tpl_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/entity.md");
+        let tpl = FrontmatterTemplate::from_file(&tpl_path)?;
+
+        let data = FrontmatterData {
+            note_type: DEFAULT_NOTE_TYPE.to_string(),
+            title: "Sample_Doc".to_string(),
+            description: "Concise document summary.".to_string(),
+            status: String::new(),
+            notebook: "docs".to_string(),
+            tags: vec!["local-ai".to_string(), "search-engine".to_string()],
+            source: "Sample_Doc.pdf".to_string(),
+            api: String::new(),
+            creation_date: "2026-12-01 14:25".to_string(),
+            modification_date: MODIFICATION_DATE_TEMPLATE.to_string(),
+        };
+
+        let opts = FrontmatterOptions::default();
+        assert_eq!(tpl.render(&data, &opts), data.render_yaml());
+        Ok(())
+    }
 }
