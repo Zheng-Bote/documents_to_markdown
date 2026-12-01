@@ -98,7 +98,14 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 
   [hardware]
   profile = "auto"
+
+  [ollama]
+  # Optionale lokale KI-Anreicherung (weglassen für 100 % Offline-Heuristik)
+  # model = "qwen2.5:7b"
+  # url = "http://127.0.0.1:11434"
+  # timeout = 30
   ```
+- **Optionale lokale Ollama-Anreicherung (`--ollama-model`):** Strikt opt-in (Standard erzeugt keinerlei Netzwerkzugriffe). Sendet einen begrenzten Auszug (Titel, Überschriften, Einleitungstext) per strukturiertem JSON-Schema an dein lokales Ollama (`--ollama-url` / `OLLAMA_HOST`, Standard `http://127.0.0.1:11434`) für semantische 1-Satz-`description` und Inhalts-`tags` – mit automatischem Fallback auf die Offline-Heuristik, falls Ollama nicht erreichbar ist.
 
 ---
 
@@ -159,6 +166,9 @@ Options:
       --vault-root <ORDNER>  Optionales Obsidian-Vault-Stammverzeichnis (für Vault-relative `--source-format wikilink`-Links)
       --frontmatter-template <PFAD>
                              Pfad zu einer externen Obsidian-/Templater-Frontmatter-Vorlage (auch via `DOCUMENTS_TO_MD_TEMPLATE`)
+      --ollama-model <MODEL> Opt-in lokales Ollama-Modell für semantische `description` & `tags` (Standard: aus / offline)
+      --ollama-url <URL>     Basis-URL für lokale Ollama-API [Standard: `OLLAMA_HOST` oder `http://127.0.0.1:11434`]
+      --ollama-timeout <SEK> HTTP-Timeout in Sekunden für Ollama-Anfragen [Standard: 30]
   -v, --verbose              Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
   -h, --help                 Hilfe anzeigen (Kurzübersicht mit `-h`, ausführliche Hilfe mit `--help`)
   -V, --version              Programm-, anydoc- und pdf-inspector-Version anzeigen

@@ -831,7 +831,10 @@ dependencies = [
  "pdf-inspector",
  "quick-xml",
  "rayon",
+ "serde",
+ "serde_json",
  "sysinfo",
+ "ureq",
  "walkdir",
  "zip",
 ]

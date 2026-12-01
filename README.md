@@ -98,7 +98,14 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 
   [hardware]
   profile = "auto"
+
+  [ollama]
+  # Optional opt-in local LLM enrichment (omit or leave unset for 100% offline heuristics)
+  # model = "qwen2.5:7b"
+  # url = "http://127.0.0.1:11434"
+  # timeout = 30
   ```
+- **Optional Local Ollama Enrichment (`--ollama-model`):** Strictly opt-in (default makes zero network requests). Sends a bounded document excerpt (title, headings, opening prose) to your local Ollama instance (`--ollama-url` / `OLLAMA_HOST`, default `http://127.0.0.1:11434`) using structured JSON schema output for semantic 1-sentence `description` and content `tags`, falling back gracefully to offline heuristics if Ollama is unreachable or times out.
 
 ---
 
@@ -159,6 +166,9 @@ Options:
       --vault-root <DIR>     Optional Obsidian vault root directory (for vault-relative `--source-format wikilink` links)
       --frontmatter-template <PATH>
                              Path to an external Obsidian/Templater YAML frontmatter template file (also via `DOCUMENTS_TO_MD_TEMPLATE`)
+      --ollama-model <MODEL> Opt-in local Ollama model for semantic `description` & `tags` (default: disabled / offline)
+      --ollama-url <URL>     Base URL for local Ollama API [default: `OLLAMA_HOST` or `http://127.0.0.1:11434`]
+      --ollama-timeout <SEC> HTTP timeout in seconds for Ollama enrichment requests [default: 30]
   -v, --verbose              Verbose output (lists ignored duplicate formats, hardware plan, and OCR timings)
   -h, --help                 Print help (use `-h` for summary, `--help` for details)
   -V, --version              Print version information

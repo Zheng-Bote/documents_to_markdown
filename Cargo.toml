@@ -18,6 +18,9 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dy
 pdf-inspector = { version = "1.27.1", features = ["ocr"] }
 quick-xml = { version = "0.41.0", default-features = false }
 rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 sysinfo = "0.40.4"
+ureq = { version = "3.5.2", default-features = false }
 walkdir = "2.5.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

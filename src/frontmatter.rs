@@ -14,6 +14,8 @@ use clap::ValueEnum;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use crate::ollama::{OllamaConfig, enrich_frontmatter};
+
 /// Template placeholder for Obsidian Templater `modification date`.
 pub const MODIFICATION_DATE_TEMPLATE: &str =
     r#"<% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>"#;
@@ -54,6 +56,7 @@ pub struct FrontmatterOptions {
     pub source_format: SourceFormat,
     pub vault_root: Option<PathBuf>,
     pub template: Option<FrontmatterTemplate>,
+    pub ollama: Option<OllamaConfig>,
 }
 
 impl Default for FrontmatterOptions {
@@ -72,6 +75,7 @@ impl Default for FrontmatterOptions {
             source_format: SourceFormat::Relative,
             vault_root: None,
             template: None,
+            ollama: None,
         }
     }
 }
@@ -469,20 +473,56 @@ fn build_frontmatter_data_with_timestamp(
     );
     let doc_meta = extract_document_metadata(source_path);
 
+    // Optional, strictly opt-in local Ollama enrichment (skipped if CLI overrides cover both fields)
+    let needs_description = options.description.is_none();
+    let needs_tags = options.max_tags > options.extra_tags.len();
+    let ollama_result = if let Some(ref ollama_cfg) = options.ollama
+        && (needs_description || needs_tags)
+    {
+        match enrich_frontmatter(ollama_cfg, &title, markdown, options.max_tags) {
+            Ok(res) => Some(res),
+            Err(err) => {
+                eprintln!(
+                    "Warning: Ollama enrichment failed for '{}' ({err:#}); falling back to offline heuristics.",
+                    title
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let ollama_description = ollama_result
+        .as_ref()
+        .and_then(|r| r.description.as_deref())
+        .map(clean_metadata_description)
+        .filter(|s| !s.is_empty());
+
     let description = match &options.description {
         Some(custom) => collapse_whitespace(custom),
-        None => doc_meta
-            .description
-            .as_deref()
-            .map(clean_metadata_description)
-            .filter(|s| !s.is_empty())
+        None => ollama_description
+            .or_else(|| {
+                doc_meta
+                    .description
+                    .as_deref()
+                    .map(clean_metadata_description)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| extract_description_from_markdown(markdown, &title)),
     };
+
+    // Priority for tags: explicit CLI --tag > Ollama tags (if enabled) > embedded metadata > offline heuristics
+    let mut combined_keywords = Vec::new();
+    if let Some(ref res) = ollama_result {
+        combined_keywords.extend(res.tags.iter().cloned());
+    }
+    combined_keywords.extend(doc_meta.keywords.iter().cloned());
 
     let tags = extract_tags(
         markdown,
         &title,
-        &doc_meta.keywords,
+        &combined_keywords,
         &options.extra_tags,
         options.max_tags,
     );
@@ -2964,6 +3004,47 @@ Body boilerplate that must be ignored.
 
         let opts = FrontmatterOptions::default();
         assert_eq!(tpl.render(&data, &opts), data.render_yaml());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ollama_unreachable_falls_back_gracefully_to_offline_heuristics() -> anyhow::Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "documents_to_md_ollama_fb_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir)?;
+
+        let src_path = temp_dir.join("Local_AI_Search.txt");
+        File::create(&src_path)?;
+        let out_path = temp_dir.join("Local_AI_Search.md");
+
+        let md = "\
+# Local AI Search
+
+## Hybrid Vector Search
+
+Private local AI search engines combine BM25 ranking with vector embeddings for fast offline retrieval.
+";
+        let opts = FrontmatterOptions {
+            ollama: Some(OllamaConfig::new(
+                "llama3.2".to_string(),
+                Some("http://127.0.0.1:1"),
+                Some(2),
+            )),
+            ..Default::default()
+        };
+
+        let (result, preserved) =
+            apply_frontmatter_with_status(md.to_string(), &src_path, Some(&out_path), &opts);
+        assert!(!preserved);
+        assert!(result.contains(
+            "description: \"Private local AI search engines combine BM25 ranking with vector embeddings for fast offline retrieval.\"\n"
+        ));
+        assert!(result.contains("tags: ["));
+
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }
