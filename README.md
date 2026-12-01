@@ -95,6 +95,9 @@ Options:
       --description <TEXT>   Override auto-extracted `description` field in YAML frontmatter
       --tag <TAG>            Additional tag(s) for YAML frontmatter (repeatable)
       --max-tags <COUNT>     Maximum number of auto-extracted content tags [default: 5]
+      --source-format <FMT>  Format of `source` link in YAML frontmatter [default: relative]
+                             [possible values: relative, wikilink, file-uri, absolute]
+      --vault-root <DIR>     Optional Obsidian vault root directory (for vault-relative `--source-format wikilink` links)
   -v, --verbose              Verbose output (lists ignored duplicate formats, hardware plan, and OCR timings)
   -h, --help                 Print help (use `-h` for summary, `--help` for details)
   -V, --version              Print version information

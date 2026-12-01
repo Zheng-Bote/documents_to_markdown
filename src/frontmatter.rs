@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Local;
+use clap::ValueEnum;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
@@ -22,6 +23,20 @@ pub const DEFAULT_NOTE_TYPE: &str = "Reference";
 /// Default maximum number of auto-extracted content tags.
 pub const DEFAULT_MAX_TAGS: usize = 5;
 
+/// Controls how the `source` field in YAML frontmatter links to the original file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SourceFormat {
+    /// Relative path from the output `.md` directory to the converted source file (default)
+    #[default]
+    Relative,
+    /// Obsidian wikilink (`[[filename.ext]]`, or vault-relative when `--vault-root` is set)
+    Wikilink,
+    /// Percent-encoded `file://` URI pointing to the canonicalized source file
+    FileUri,
+    /// Normalized absolute filesystem path using `/` separators
+    Absolute,
+}
+
 /// Configuration options controlling YAML frontmatter generation.
 #[derive(Debug, Clone)]
 pub struct FrontmatterOptions {
@@ -33,6 +48,8 @@ pub struct FrontmatterOptions {
     pub description: Option<String>,
     pub extra_tags: Vec<String>,
     pub max_tags: usize,
+    pub source_format: SourceFormat,
+    pub vault_root: Option<PathBuf>,
 }
 
 impl Default for FrontmatterOptions {
@@ -46,6 +63,8 @@ impl Default for FrontmatterOptions {
             description: None,
             extra_tags: Vec::new(),
             max_tags: DEFAULT_MAX_TAGS,
+            source_format: SourceFormat::Relative,
+            vault_root: None,
         }
     }
 }
@@ -230,7 +249,12 @@ fn build_frontmatter_data_with_timestamp(
 ) -> FrontmatterData {
     let title = resolve_title(source_path, output_path);
     let notebook = resolve_notebook(source_path, output_path, options.notebook.as_deref());
-    let source = compute_relative_source_path(source_path, output_path);
+    let source = format_source_link(
+        source_path,
+        output_path,
+        options.source_format,
+        options.vault_root.as_deref(),
+    );
     let doc_meta = extract_document_metadata(source_path);
 
     let description = match &options.description {
@@ -302,6 +326,102 @@ pub fn resolve_notebook(
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Formats the `source` frontmatter field according to the selected `SourceFormat`.
+pub fn format_source_link(
+    source_path: &Path,
+    output_path: Option<&Path>,
+    format: SourceFormat,
+    vault_root: Option<&Path>,
+) -> String {
+    match format {
+        SourceFormat::Relative => compute_relative_source_path(source_path, output_path),
+        SourceFormat::Wikilink => format_wikilink_source(source_path, vault_root),
+        SourceFormat::FileUri => format_file_uri(source_path),
+        SourceFormat::Absolute => {
+            path_to_forward_slashes(&normalize_path_with_existing_ancestor(source_path))
+        }
+    }
+}
+
+/// Formats `source` as an Obsidian wikilink (`[[filename.ext]]`), or vault-relative
+/// (`[[folder/filename.ext]]`) when `vault_root` contains `source_path`.
+pub fn format_wikilink_source(source_path: &Path, vault_root: Option<&Path>) -> String {
+    let abs_source = normalize_path_with_existing_ancestor(source_path);
+
+    if let Some(root) = vault_root {
+        let abs_root = normalize_path_with_existing_ancestor(root);
+        if let Ok(rel) = abs_source.strip_prefix(&abs_root) {
+            let rel_str = path_to_forward_slashes(rel);
+            if !rel_str.is_empty() && rel_str != "." {
+                return format!("[[{rel_str}]]");
+            }
+        }
+    }
+
+    let filename = abs_source
+        .file_name()
+        .or_else(|| source_path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_to_forward_slashes(&abs_source));
+    format!("[[{filename}]]")
+}
+
+/// Formats `source` as an RFC 3986 / RFC 8089 percent-encoded `file://` URI.
+pub fn format_file_uri(source_path: &Path) -> String {
+    let abs_source = normalize_path_with_existing_ancestor(source_path);
+    let mut uri = String::from("file://");
+    let mut has_leading_slash = false;
+
+    for comp in abs_source.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                // Windows drive prefix (e.g. `C:`) needs a leading slash: `file:///C:/...`
+                uri.push('/');
+                has_leading_slash = true;
+                let prefix_str = prefix.as_os_str().to_string_lossy();
+                uri.push_str(&prefix_str);
+            }
+            Component::RootDir => {
+                if !has_leading_slash {
+                    uri.push('/');
+                    has_leading_slash = true;
+                }
+            }
+            Component::Normal(seg) => {
+                if !uri.ends_with('/') {
+                    uri.push('/');
+                }
+                percent_encode_uri_segment(&seg.to_string_lossy(), &mut uri);
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+
+    if uri == "file://" {
+        uri.push('/');
+    }
+    uri
+}
+
+fn percent_encode_uri_segment(segment: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in segment.as_bytes() {
+        let is_safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
+                    | b'+' | b',' | b';' | b'=' | b'@'
+            );
+        if is_safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
 }
 
 /// Computes the relative path from the output `.md` file's directory (or CWD when
@@ -2405,5 +2525,78 @@ Moderne Vektor Suche unterstützt hybride Abfragen für lokale KI.
         // Stopword "für" / "und" must break bigram adjacency
         assert!(!tags.contains(&"ki-sichere".to_string()));
         assert!(!tags.contains(&"suche-wissensgraph".to_string()));
+    }
+
+    #[test]
+    fn test_source_formats_all_variants_and_special_chars() -> anyhow::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "documents_to_md_src_fmt_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault_sub = base.join("vault/Architektur Notes");
+        let out_dir = base.join("vault/md");
+        fs::create_dir_all(&vault_sub)?;
+        fs::create_dir_all(&out_dir)?;
+
+        let src_file = vault_sub.join("Übersicht #1 (50%).pdf");
+        File::create(&src_file)?;
+        let out_file = out_dir.join("Übersicht #1 (50%).md");
+
+        // 1. Relative
+        assert_eq!(
+            format_source_link(&src_file, Some(&out_file), SourceFormat::Relative, None),
+            "../Architektur Notes/Übersicht #1 (50%).pdf"
+        );
+
+        // 2. Wikilink (basename without vault_root)
+        assert_eq!(
+            format_source_link(&src_file, Some(&out_file), SourceFormat::Wikilink, None),
+            "[[Übersicht #1 (50%).pdf]]"
+        );
+
+        // 2b. Wikilink (vault-relative with vault_root)
+        let vault_root = base.join("vault");
+        assert_eq!(
+            format_source_link(
+                &src_file,
+                Some(&out_file),
+                SourceFormat::Wikilink,
+                Some(&vault_root)
+            ),
+            "[[Architektur Notes/Übersicht #1 (50%).pdf]]"
+        );
+
+        // 2c. Wikilink fallback to basename when source is outside vault_root
+        let outside_vault = base.join("other_vault");
+        fs::create_dir_all(&outside_vault)?;
+        assert_eq!(
+            format_source_link(
+                &src_file,
+                Some(&out_file),
+                SourceFormat::Wikilink,
+                Some(&outside_vault)
+            ),
+            "[[Übersicht #1 (50%).pdf]]"
+        );
+
+        // 3. FileUri (percent-encoded spaces, umlauts, `#`, `%`)
+        let uri = format_source_link(&src_file, Some(&out_file), SourceFormat::FileUri, None);
+        assert!(uri.starts_with("file:///"), "Expected file:/// URI, got {uri}");
+        assert!(
+            uri.ends_with("/Architektur%20Notes/%C3%9Cbersicht%20%231%20(50%25).pdf"),
+            "Unexpected URI encoding: {uri}"
+        );
+
+        // 4. Absolute
+        let abs = format_source_link(&src_file, Some(&out_file), SourceFormat::Absolute, None);
+        assert!(abs.starts_with('/'), "Expected absolute path, got {abs}");
+        assert!(
+            abs.ends_with("/Architektur Notes/Übersicht #1 (50%).pdf"),
+            "Unexpected absolute path: {abs}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

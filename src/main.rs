@@ -13,7 +13,8 @@ use clap::Parser;
 use walkdir::WalkDir;
 
 use crate::frontmatter::{
-    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, apply_frontmatter_with_status,
+    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, SourceFormat,
+    apply_frontmatter_with_status,
 };
 use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
 use crate::pdf_ocr::{CliOcrMode, convert_pdf_hybrid};
@@ -156,6 +157,14 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_MAX_TAGS, value_name = "COUNT")]
     max_tags: usize,
 
+    /// Format of the `source` link in YAML frontmatter (`relative`, `wikilink`, `file-uri`, `absolute`)
+    #[arg(long, value_enum, default_value_t = SourceFormat::Relative, value_name = "FORMAT")]
+    source_format: SourceFormat,
+
+    /// Optional Obsidian vault root directory (used with `--source-format wikilink` for vault-relative links)
+    #[arg(long, value_name = "DIR")]
+    vault_root: Option<PathBuf>,
+
     /// Verbose output (lists ignored lower-priority formats, hardware profile details, and OCR statistics)
     #[arg(short, long)]
     verbose: bool,
@@ -180,6 +189,8 @@ impl Cli {
             description: self.description.clone(),
             extra_tags: self.tags.clone(),
             max_tags: self.max_tags,
+            source_format: self.source_format,
+            vault_root: self.vault_root.clone(),
         }
     }
 }
@@ -838,6 +849,8 @@ mod tests {
             description: None,
             tags: Vec::new(),
             max_tags: DEFAULT_MAX_TAGS,
+            source_format: SourceFormat::Relative,
+            vault_root: None,
             verbose: true,
             help: None,
             version: None,
@@ -908,5 +921,36 @@ mod tests {
             ])
             .is_err()
         );
+
+        // --source-format variants & --vault-root parsing
+        let cli_wiki = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--source-format",
+            "wikilink",
+            "--vault-root",
+            "/tmp/vault",
+        ])
+        .unwrap();
+        assert_eq!(cli_wiki.source_format, SourceFormat::Wikilink);
+        assert_eq!(cli_wiki.vault_root, Some(PathBuf::from("/tmp/vault")));
+
+        let cli_uri = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--source-format",
+            "file-uri",
+        ])
+        .unwrap();
+        assert_eq!(cli_uri.source_format, SourceFormat::FileUri);
+
+        let cli_abs = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--source-format",
+            "absolute",
+        ])
+        .unwrap();
+        assert_eq!(cli_abs.source_format, SourceFormat::Absolute);
     }
 }

@@ -92,6 +92,9 @@ Options:
       --description <TEXT>   Automatisch extrahierte `description` im YAML-Frontmatter überschreiben
       --tag <TAG>            Zusätzliche(n) Tag(s) für das YAML-Frontmatter (mehrfach nutzbar)
       --max-tags <ANZAHL>    Maximale Anzahl automatisch extrahierter Inhalts-Tags [Standard: 5]
+      --source-format <FMT>  Format des `source`-Links im YAML-Frontmatter [Standard: relative]
+                             [mögliche Werte: relative, wikilink, file-uri, absolute]
+      --vault-root <ORDNER>  Optionales Obsidian-Vault-Stammverzeichnis (für Vault-relative `--source-format wikilink`-Links)
   -v, --verbose              Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
   -h, --help                 Hilfe anzeigen (Kurzübersicht mit `-h`, ausführliche Hilfe mit `--help`)
   -V, --version              Programm-, anydoc- und pdf-inspector-Version anzeigen
