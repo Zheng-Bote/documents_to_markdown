@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Persistent TOML configuration file support (`src/config.rs`, zero extra dependencies): auto-discovers `~/.config/documents_to_md/config.toml` (or platform config dir) and `./.documents_to_md.toml`, supports `--config <PATH>` and `--no-config`, resolves relative paths against the config file directory (including `~/` expansion), and enforces strict precedence (`CLI > env > local config > user config > defaults`) (#8).
 - Enhanced macOS `DocumentsToMd.app` Finder launcher (`assets/macos-launcher.sh`) with interactive selection for single file vs. folder, conversion mode (`--skip-existing` vs. `--preserve-frontmatter`), optional recursive subfolder scanning (`-r`), safe AppleScript dialog argument passing, and clean cancel handling (#9).
 - Added custom multi-resolution Retina macOS application icon (`assets/DocumentsToMd.icns`) registered via `CFBundleIconFile` in `DocumentsToMd.app/Contents/Info.plist` (#9).
 

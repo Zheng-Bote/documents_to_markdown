@@ -81,6 +81,24 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 - **Sichere Re-Konvertierung (`--preserve-frontmatter`):** Behält manuell gepflegtes YAML-Frontmatter unverändert bei und aktualisiert nur den Markdown-Inhalt darunter.
 - **Flexibles `source`-Format (`--source-format`):** Wahl zwischen `relative` (Standard), `wikilink` (optional Vault-relativ über `--vault-root`), RFC-3986-kodierter `file-uri` oder `absolute`.
 - **Eigene Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** [`templates/entity.md`](templates/entity.md) kopieren und beliebig um eigene Properties erweitern; Kommentare sowie Template-Body unterhalb von `---` werden automatisch entfernt.
+- **Persistente TOML-Konfiguration (`--config` / `--no-config`):** Wiederkehrende Standardwerte lassen sich in `~/.config/documents_to_md/config.toml` (benutzerweit) und/oder `./.documents_to_md.toml` (projektlokal) ablegen. Priorität: `CLI-Flags > Umgebungsvariablen > lokale Config > User-Config > Standardwerte`:
+  ```toml
+  recursive = true
+
+  [frontmatter]
+  preserve_frontmatter = true
+  source_format = "wikilink"
+  vault_root = "~/Documents/obsidian-vault"
+  template = "templates/entity.md"
+  max_tags = 5
+
+  [ocr]
+  mode = "auto"
+  offline = false
+
+  [hardware]
+  profile = "auto"
+  ```
 
 ---
 
@@ -126,6 +144,8 @@ Options:
       --hw-profile <PROFIL>  Hardware-Profil für SIMD / Threading / GPU-Optimierung [default: auto]
                              [possible values: auto, intel-6c-64g-8vram, mac-m1-32g, mac-m5-max-64g, cpu-simd]
       --hw-info              Erkannte Computer-Hardware (CPU, SIMD, RAM, GPU/VRAM) und Optimierungsparameter anzeigen
+      --config <PFAD>        Pfad zu einer expliziten TOML-Konfigurationsdatei (überschreibt automatisch erkannte Config-Dateien)
+      --no-config            Automatisch erkannte TOML-Konfigurationsdateien ignorieren
       --no-frontmatter       Automatische YAML-Frontmatter-Erzeugung deaktivieren (standardmäßig aktiv)
       --preserve-frontmatter Bestehendes YAML-Frontmatter beim Überschreiben vorhandener `.md`-Dateien erhalten (aktualisiert nur den Inhalt)
       --type <TYPE>          Feld `type` im YAML-Frontmatter [Standard: Reference]

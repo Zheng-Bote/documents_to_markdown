@@ -1,3 +1,4 @@
+mod config;
 mod frontmatter;
 mod hardware;
 mod pdf_ocr;
@@ -12,6 +13,7 @@ use anydoc::Format;
 use clap::Parser;
 use walkdir::WalkDir;
 
+use crate::config::AppConfig;
 use crate::frontmatter::{
     DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, FrontmatterTemplate, SourceFormat,
     apply_frontmatter_with_status,
@@ -105,9 +107,9 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// OCR mode for PDF files via pdf-inspector + PP-OCRv6 (`auto`, `force`, `off`)
-    #[arg(long, value_enum, default_value_t = CliOcrMode::Auto, value_name = "MODE")]
-    ocr: CliOcrMode,
+    /// OCR mode for PDF files via pdf-inspector + PP-OCRv6 (`auto`, `force`, `off`; default: `auto`)
+    #[arg(long, value_enum, value_name = "MODE")]
+    ocr: Option<CliOcrMode>,
 
     /// Optional render resolution in DPI for PDF OCR pages (default: hardware-dependent 150 or 180 DPI)
     #[arg(long, value_name = "DPI")]
@@ -117,13 +119,21 @@ struct Cli {
     #[arg(long)]
     ocr_offline: bool,
 
-    /// Hardware profile preset for SIMD / Threading / GPU optimization (`auto`, `intel-6c-64g-8vram`, `mac-m1-32g`, `mac-m5-max-64g`, `cpu-simd`)
-    #[arg(long, value_enum, default_value_t = HardwareProfilePreset::Auto, value_name = "PROFILE")]
-    hw_profile: HardwareProfilePreset,
+    /// Hardware profile preset for SIMD / Threading / GPU optimization (`auto`, `intel-6c-64g-8vram`, `mac-m1-32g`, `mac-m5-max-64g`, `cpu-simd`; default: `auto`)
+    #[arg(long, value_enum, value_name = "PROFILE")]
+    hw_profile: Option<HardwareProfilePreset>,
 
     /// Display detected computer hardware (CPU, SIMD, RAM, GPU/VRAM) and optimization tuning parameters
     #[arg(long)]
     hw_info: bool,
+
+    /// Path to an explicit TOML configuration file (overrides auto-discovered user/local config files)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_config")]
+    config: Option<PathBuf>,
+
+    /// Ignore all auto-discovered TOML configuration files (`~/.config/documents_to_md/config.toml` and `.documents_to_md.toml`)
+    #[arg(long)]
+    no_config: bool,
 
     /// Disable automatic YAML frontmatter generation (enabled by default)
     #[arg(long)]
@@ -153,13 +163,13 @@ struct Cli {
     #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
     tags: Vec<String>,
 
-    /// Maximum number of auto-extracted content tags in YAML frontmatter
-    #[arg(long, default_value_t = DEFAULT_MAX_TAGS, value_name = "COUNT")]
-    max_tags: usize,
+    /// Maximum number of auto-extracted content tags in YAML frontmatter (default: `5`)
+    #[arg(long, value_name = "COUNT")]
+    max_tags: Option<usize>,
 
-    /// Format of the `source` link in YAML frontmatter (`relative`, `wikilink`, `file-uri`, `absolute`)
-    #[arg(long, value_enum, default_value_t = SourceFormat::Relative, value_name = "FORMAT")]
-    source_format: SourceFormat,
+    /// Format of the `source` link in YAML frontmatter (`relative`, `wikilink`, `file-uri`, `absolute`; default: `relative`)
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    source_format: Option<SourceFormat>,
 
     /// Optional Obsidian vault root directory (used with `--source-format wikilink` for vault-relative links)
     #[arg(long, value_name = "DIR")]
@@ -182,21 +192,58 @@ struct Cli {
     version: Option<bool>,
 }
 
-impl Cli {
-    fn resolve_template_path(&self) -> Option<PathBuf> {
-        self.frontmatter_template.clone().or_else(|| {
-            std::env::var_os("DOCUMENTS_TO_MD_TEMPLATE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-    }
+/// Effective runtime settings resolved from built-in defaults, TOML config files,
+/// environment variables, and explicit CLI arguments (`CLI > env > local > user > defaults`).
+#[derive(Debug, Clone)]
+struct EffectiveSettings {
+    output: Option<PathBuf>,
+    recursive: bool,
+    stdout: bool,
+    skip_existing: bool,
+    dry_run: bool,
+    ocr: CliOcrMode,
+    ocr_dpi: Option<f32>,
+    ocr_offline: bool,
+    hw_profile: HardwareProfilePreset,
+    verbose: bool,
+    frontmatter: FrontmatterOptions,
+    loaded_config_paths: Vec<PathBuf>,
+}
 
-    fn build_frontmatter_options(&self) -> Result<FrontmatterOptions> {
-        let template = if let Some(template_path) = self.resolve_template_path() {
-            // Validate explicitly supplied CLI template path even if --no-frontmatter is set;
-            // only skip loading env var fallback when --no-frontmatter is active.
-            if self.frontmatter_template.is_some() || !self.no_frontmatter {
-                Some(FrontmatterTemplate::from_file(&template_path)?)
+impl Cli {
+    fn resolve_settings(&self, cfg: &AppConfig) -> Result<EffectiveSettings> {
+        let env_template = std::env::var_os("DOCUMENTS_TO_MD_TEMPLATE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        let frontmatter_enabled = if self.no_frontmatter {
+            false
+        } else {
+            cfg.frontmatter_enabled.unwrap_or(true)
+        };
+
+        // Explicit CLI --skip-existing / --preserve-frontmatter overrides any opposite config value
+        let (skip_existing, preserve_frontmatter) = if self.skip_existing {
+            (true, false)
+        } else if self.preserve_frontmatter {
+            (false, true)
+        } else {
+            (
+                cfg.skip_existing.unwrap_or(false),
+                cfg.preserve_frontmatter.unwrap_or(false),
+            )
+        };
+
+        // Precedence for template: CLI > DOCUMENTS_TO_MD_TEMPLATE > config file
+        let template_path = self
+            .frontmatter_template
+            .clone()
+            .or(env_template)
+            .or_else(|| cfg.frontmatter_template.clone());
+
+        let template = if let Some(path) = template_path {
+            if self.frontmatter_template.is_some() || frontmatter_enabled {
+                Some(FrontmatterTemplate::from_file(&path)?)
             } else {
                 None
             }
@@ -204,23 +251,52 @@ impl Cli {
             None
         };
 
-        Ok(FrontmatterOptions {
-            enabled: !self.no_frontmatter,
-            preserve_existing: self.preserve_frontmatter,
-            note_type: self
-                .note_type
+        let extra_tags = if !self.tags.is_empty() {
+            self.tags.clone()
+        } else {
+            cfg.tags.clone().unwrap_or_default()
+        };
+
+        let note_type_val = self.note_type.clone().or_else(|| cfg.note_type.clone());
+        let status_val = self.status.clone().or_else(|| cfg.status.clone());
+
+        let frontmatter = FrontmatterOptions {
+            enabled: frontmatter_enabled,
+            preserve_existing: preserve_frontmatter,
+            note_type: note_type_val
                 .clone()
                 .unwrap_or_else(|| DEFAULT_NOTE_TYPE.to_string()),
-            note_type_explicit: self.note_type.is_some(),
-            notebook: self.notebook.clone(),
-            status: self.status.clone().unwrap_or_default(),
-            status_explicit: self.status.is_some(),
-            description: self.description.clone(),
-            extra_tags: self.tags.clone(),
-            max_tags: self.max_tags,
-            source_format: self.source_format,
-            vault_root: self.vault_root.clone(),
+            note_type_explicit: note_type_val.is_some(),
+            notebook: self.notebook.clone().or_else(|| cfg.notebook.clone()),
+            status: status_val.clone().unwrap_or_default(),
+            status_explicit: status_val.is_some(),
+            description: self.description.clone().or_else(|| cfg.description.clone()),
+            extra_tags,
+            max_tags: self.max_tags.or(cfg.max_tags).unwrap_or(DEFAULT_MAX_TAGS),
+            source_format: self
+                .source_format
+                .or(cfg.source_format)
+                .unwrap_or(SourceFormat::Relative),
+            vault_root: self.vault_root.clone().or_else(|| cfg.vault_root.clone()),
             template,
+        };
+
+        Ok(EffectiveSettings {
+            output: self.output.clone(),
+            recursive: self.recursive || cfg.recursive.unwrap_or(false),
+            stdout: self.stdout,
+            skip_existing,
+            dry_run: self.dry_run,
+            ocr: self.ocr.or(cfg.ocr).unwrap_or(CliOcrMode::Auto),
+            ocr_dpi: self.ocr_dpi.or(cfg.ocr_dpi),
+            ocr_offline: self.ocr_offline || cfg.ocr_offline.unwrap_or(false),
+            hw_profile: self
+                .hw_profile
+                .or(cfg.hw_profile)
+                .unwrap_or(HardwareProfilePreset::Auto),
+            verbose: self.verbose || cfg.verbose.unwrap_or(false),
+            frontmatter,
+            loaded_config_paths: cfg.loaded_paths.clone(),
         })
     }
 }
@@ -368,18 +444,18 @@ fn resolve_dir_output_path(
 /// `PP-OCRv6` for PDFs that require OCR on one or more pages.
 fn convert_document_to_markdown(
     path: &Path,
-    cli: &Cli,
+    settings: &EffectiveSettings,
     plan: &HardwareOptimizationPlan,
 ) -> Result<String> {
     let is_pdf = Format::from_path(path) == Some(Format::Pdf);
 
     if is_pdf {
         // Fast native path first unless --ocr force is set
-        if cli.ocr == CliOcrMode::Auto {
+        if settings.ocr == CliOcrMode::Auto {
             match anydoc::to_markdown(path) {
                 Ok(md) => return Ok(md),
                 Err(anydoc::ConvertError::NeedsOcr { pages, page_count }) => {
-                    if cli.verbose {
+                    if settings.verbose {
                         eprintln!(
                             "Info: PDF {} requires OCR on {} of {} page(s) ({:?}) -> initiating pdf-inspector + PP-OCRv6...",
                             path.display(),
@@ -391,7 +467,7 @@ fn convert_document_to_markdown(
                 }
                 Err(err) => {
                     // For other errors, still attempt pdf-inspector hybrid pipeline before giving up
-                    if cli.verbose {
+                    if settings.verbose {
                         eprintln!(
                             "Notice: Standard PDF extraction reported '{err}', trying hybrid OCR pipeline..."
                         );
@@ -403,12 +479,12 @@ fn convert_document_to_markdown(
         let report = convert_pdf_hybrid(
             path,
             plan,
-            cli.ocr,
-            cli.ocr_dpi,
-            cli.ocr_offline,
-            cli.verbose,
+            settings.ocr,
+            settings.ocr_dpi,
+            settings.ocr_offline,
+            settings.verbose,
         )?;
-        if cli.verbose || !report.pages_routed_to_ocr.is_empty() {
+        if settings.verbose || !report.pages_routed_to_ocr.is_empty() {
             eprintln!(
                 "PDF Hybrid Pipeline ({}): {} total pages, {} OCR candidates ({:?}), {} recognized via PP-OCRv6 (Renderer: {}, EP: {}, Duration: {} ms [Render: {} ms, OCR: {} ms])",
                 path.file_name().unwrap_or_default().to_string_lossy(),
@@ -434,10 +510,10 @@ fn convert_document_to_markdown(
             let report = convert_pdf_hybrid(
                 path,
                 plan,
-                cli.ocr,
-                cli.ocr_dpi,
-                cli.ocr_offline,
-                cli.verbose,
+                settings.ocr,
+                settings.ocr_dpi,
+                settings.ocr_offline,
+                settings.verbose,
             )?;
             Ok(report.markdown)
         }
@@ -446,7 +522,7 @@ fn convert_document_to_markdown(
 }
 
 fn convert_single_file(
-    cli: &Cli,
+    settings: &EffectiveSettings,
     input_file: &Path,
     plan: &HardwareOptimizationPlan,
 ) -> Result<()> {
@@ -464,18 +540,17 @@ fn convert_single_file(
         );
     }
 
-    let fm_options = cli.build_frontmatter_options()?;
-
-    if cli.stdout {
-        if cli.dry_run {
+    if settings.stdout {
+        if settings.dry_run {
             println!(
                 "[DRY-RUN] Would convert {} to stdout",
                 input_file.display()
             );
             return Ok(());
         }
-        let raw_markdown = convert_document_to_markdown(input_file, cli, plan)?;
-        let (markdown, _) = apply_frontmatter_with_status(raw_markdown, input_file, None, &fm_options);
+        let raw_markdown = convert_document_to_markdown(input_file, settings, plan)?;
+        let (markdown, _) =
+            apply_frontmatter_with_status(raw_markdown, input_file, None, &settings.frontmatter);
         use std::io::Write;
         if let Err(err) = std::io::stdout().write_all(markdown.as_bytes())
             && err.kind() != std::io::ErrorKind::BrokenPipe
@@ -485,7 +560,7 @@ fn convert_single_file(
         return Ok(());
     }
 
-    let output_path = match &cli.output {
+    let output_path = match &settings.output {
         Some(out) => {
             if out.is_dir() {
                 let stem = input_file
@@ -500,8 +575,8 @@ fn convert_single_file(
         None => input_file.with_extension("md"),
     };
 
-    if cli.skip_existing && output_path.exists() {
-        if cli.verbose {
+    if settings.skip_existing && output_path.exists() {
+        if settings.verbose {
             println!(
                 "Skipping {} (target file {} already exists)",
                 input_file.display(),
@@ -511,7 +586,7 @@ fn convert_single_file(
         return Ok(());
     }
 
-    if cli.dry_run {
+    if settings.dry_run {
         println!(
             "[DRY-RUN] {} -> {}",
             input_file.display(),
@@ -520,11 +595,15 @@ fn convert_single_file(
         return Ok(());
     }
 
-    let raw_markdown = convert_document_to_markdown(input_file, cli, plan)?;
-    let (markdown, preserved_fm) =
-        apply_frontmatter_with_status(raw_markdown, input_file, Some(&output_path), &fm_options);
+    let raw_markdown = convert_document_to_markdown(input_file, settings, plan)?;
+    let (markdown, preserved_fm) = apply_frontmatter_with_status(
+        raw_markdown,
+        input_file,
+        Some(&output_path),
+        &settings.frontmatter,
+    );
 
-    if cli.verbose && preserved_fm {
+    if settings.verbose && preserved_fm {
         println!(
             "Info: Preserved existing YAML frontmatter in {}",
             output_path.display()
@@ -559,22 +638,22 @@ fn convert_single_file(
 }
 
 fn convert_directory(
-    cli: &Cli,
+    settings: &EffectiveSettings,
     input_dir: &Path,
     plan: &HardwareOptimizationPlan,
 ) -> Result<bool> {
-    if cli.stdout {
+    if settings.stdout {
         bail!(
             "--stdout can only be used with a single file, not with a directory."
         );
     }
 
-    let groups = collect_candidate_groups(input_dir, cli.recursive)?;
+    let groups = collect_candidate_groups(input_dir, settings.recursive)?;
     if groups.is_empty() {
         println!(
             "No supported documents found in {}{}.",
             input_dir.display(),
-            if cli.recursive {
+            if settings.recursive {
                 " (recursive)"
             } else {
                 " (non-recursive, use -r for subfolders)"
@@ -583,18 +662,17 @@ fn convert_directory(
         return Ok(true);
     }
 
-    let fm_options = cli.build_frontmatter_options()?;
     let mut converted_count = 0usize;
     let mut skipped_duplicates_count = 0usize;
     let mut skipped_existing_count = 0usize;
     let mut error_count = 0usize;
 
     for group in &groups {
-        let output_path = resolve_dir_output_path(input_dir, cli.output.as_deref(), group);
+        let output_path = resolve_dir_output_path(input_dir, settings.output.as_deref(), group);
         let duplicate_count = group.candidates.len().saturating_sub(1);
         skipped_duplicates_count += duplicate_count;
 
-        if duplicate_count > 0 && (cli.verbose || cli.dry_run) {
+        if duplicate_count > 0 && (settings.verbose || settings.dry_run) {
             let skipped_list: Vec<String> = group
                 .skipped_paths()
                 .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
@@ -611,9 +689,9 @@ fn convert_directory(
             );
         }
 
-        if cli.skip_existing && output_path.exists() {
+        if settings.skip_existing && output_path.exists() {
             skipped_existing_count += 1;
-            if cli.verbose {
+            if settings.verbose {
                 println!(
                     "Skipping '{}' (target file {} already exists)",
                     group.best_path().display(),
@@ -623,7 +701,7 @@ fn convert_directory(
             continue;
         }
 
-        if cli.dry_run {
+        if settings.dry_run {
             println!(
                 "[DRY-RUN] {} -> {}",
                 group.best_path().display(),
@@ -639,7 +717,7 @@ fn convert_directory(
         let mut markdown_out = None;
 
         for (idx, (candidate_path, _prio)) in group.candidates.iter().enumerate() {
-            match convert_document_to_markdown(candidate_path, cli, plan) {
+            match convert_document_to_markdown(candidate_path, settings, plan) {
                 Ok(md) => {
                     if idx > 0 {
                         eprintln!(
@@ -686,9 +764,13 @@ fn convert_directory(
             }
         }
 
-        let (markdown, preserved_fm) =
-            apply_frontmatter_with_status(markdown, source_path, Some(&output_path), &fm_options);
-        if cli.verbose && preserved_fm {
+        let (markdown, preserved_fm) = apply_frontmatter_with_status(
+            markdown,
+            source_path,
+            Some(&output_path),
+            &settings.frontmatter,
+        );
+        if settings.verbose && preserved_fm {
             println!(
                 "Info: Preserved existing YAML frontmatter in {}",
                 output_path.display()
@@ -722,7 +804,9 @@ fn convert_directory(
 
 fn run() -> Result<bool> {
     let cli = Cli::parse();
-    let plan = HardwareOptimizationPlan::from_preset(cli.hw_profile);
+    let app_config = AppConfig::load(cli.config.as_deref(), cli.no_config)?;
+    let settings = cli.resolve_settings(&app_config)?;
+    let plan = HardwareOptimizationPlan::from_preset(settings.hw_profile);
 
     // Configure global Rayon thread pool according to hardware plan
     let _ = rayon::ThreadPoolBuilder::new()
@@ -736,7 +820,15 @@ fn run() -> Result<bool> {
         return Ok(true);
     }
 
-    if cli.verbose {
+    if settings.verbose {
+        if !settings.loaded_config_paths.is_empty() {
+            let paths: Vec<String> = settings
+                .loaded_config_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            println!("Info: Loaded config file(s): {}", paths.join(", "));
+        }
         println!("=== Hardware & SIMD Optimization Profile ===");
         println!("{}", plan.format_summary());
         println!("===========================================");
@@ -750,13 +842,10 @@ fn run() -> Result<bool> {
         bail!("Input path does not exist: {}", input.display());
     }
 
-    // Fail fast on invalid --frontmatter-template before starting any conversion
-    let _ = cli.build_frontmatter_options()?;
-
     if input.is_dir() {
-        convert_directory(&cli, input, &plan)
+        convert_directory(&settings, input, &plan)
     } else {
-        convert_single_file(&cli, input, &plan)?;
+        convert_single_file(&settings, input, &plan)?;
         Ok(true)
     }
 }
@@ -869,11 +958,13 @@ mod tests {
             stdout: false,
             skip_existing: false,
             dry_run: false,
-            ocr: CliOcrMode::Auto,
+            ocr: None,
             ocr_dpi: None,
             ocr_offline: true,
-            hw_profile: HardwareProfilePreset::Auto,
+            hw_profile: None,
             hw_info: false,
+            config: None,
+            no_config: true,
             no_frontmatter: false,
             preserve_frontmatter: false,
             note_type: None,
@@ -881,17 +972,18 @@ mod tests {
             status: None,
             description: None,
             tags: Vec::new(),
-            max_tags: DEFAULT_MAX_TAGS,
-            source_format: SourceFormat::Relative,
+            max_tags: None,
+            source_format: None,
             vault_root: None,
             frontmatter_template: None,
             verbose: true,
             help: None,
             version: None,
         };
-        let plan = HardwareOptimizationPlan::from_preset(cli.hw_profile);
+        let settings = cli.resolve_settings(&AppConfig::default())?;
+        let plan = HardwareOptimizationPlan::from_preset(settings.hw_profile);
 
-        let success = convert_directory(&cli, &temp_dir, &plan)?;
+        let success = convert_directory(&settings, &temp_dir, &plan)?;
         assert!(success);
 
         let md_path = temp_dir.join("table.md");
@@ -966,7 +1058,7 @@ mod tests {
             "/tmp/vault",
         ])
         .unwrap();
-        assert_eq!(cli_wiki.source_format, SourceFormat::Wikilink);
+        assert_eq!(cli_wiki.source_format, Some(SourceFormat::Wikilink));
         assert_eq!(cli_wiki.vault_root, Some(PathBuf::from("/tmp/vault")));
 
         let cli_uri = Cli::try_parse_from([
@@ -976,7 +1068,7 @@ mod tests {
             "file-uri",
         ])
         .unwrap();
-        assert_eq!(cli_uri.source_format, SourceFormat::FileUri);
+        assert_eq!(cli_uri.source_format, Some(SourceFormat::FileUri));
 
         let cli_abs = Cli::try_parse_from([
             "documents_to_md",
@@ -985,7 +1077,7 @@ mod tests {
             "absolute",
         ])
         .unwrap();
-        assert_eq!(cli_abs.source_format, SourceFormat::Absolute);
+        assert_eq!(cli_abs.source_format, Some(SourceFormat::Absolute));
 
         let cli_tpl = Cli::try_parse_from([
             "documents_to_md",
@@ -998,5 +1090,92 @@ mod tests {
             cli_tpl.frontmatter_template,
             Some(PathBuf::from("/tmp/entity.md"))
         );
+
+        // --config & --no-config parsing and mutual exclusion
+        let cli_cfg = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--config",
+            "/tmp/custom.toml",
+        ])
+        .unwrap();
+        assert_eq!(cli_cfg.config, Some(PathBuf::from("/tmp/custom.toml")));
+        assert!(!cli_cfg.no_config);
+
+        assert!(
+            Cli::try_parse_from([
+                "documents_to_md",
+                "data",
+                "--config",
+                "/tmp/custom.toml",
+                "--no-config"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_config_cli_precedence_overrides_config_values() -> Result<()> {
+        let cfg = AppConfig::parse_toml(
+            r#"
+recursive = true
+preserve_frontmatter = true
+
+[frontmatter]
+type = "Note"
+source_format = "wikilink"
+max_tags = 3
+tags = ["from-config"]
+
+[ocr]
+mode = "off"
+dpi = 120
+"#,
+            Path::new("/tmp"),
+            "precedence.toml",
+        )?;
+
+        // Without CLI overrides, config values apply
+        let cli_defaults = Cli::try_parse_from(["documents_to_md", "data"]).unwrap();
+        let eff_from_cfg = cli_defaults.resolve_settings(&cfg)?;
+        assert!(eff_from_cfg.recursive);
+        assert!(eff_from_cfg.frontmatter.preserve_existing);
+        assert!(!eff_from_cfg.skip_existing);
+        assert_eq!(eff_from_cfg.frontmatter.note_type, "Note");
+        assert_eq!(eff_from_cfg.frontmatter.source_format, SourceFormat::Wikilink);
+        assert_eq!(eff_from_cfg.frontmatter.max_tags, 3);
+        assert_eq!(eff_from_cfg.frontmatter.extra_tags, vec!["from-config"]);
+        assert_eq!(eff_from_cfg.ocr, CliOcrMode::Off);
+        assert_eq!(eff_from_cfg.ocr_dpi, Some(120.0));
+
+        // Explicit CLI flags override config values (including --skip-existing beating config preserve_frontmatter)
+        let cli_override = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--skip-existing",
+            "--type",
+            "ADR",
+            "--source-format",
+            "file-uri",
+            "--max-tags",
+            "6",
+            "--tag",
+            "from-cli",
+            "--ocr",
+            "force",
+            "--ocr-dpi",
+            "200",
+        ])
+        .unwrap();
+        let eff_override = cli_override.resolve_settings(&cfg)?;
+        assert!(eff_override.skip_existing);
+        assert!(!eff_override.frontmatter.preserve_existing);
+        assert_eq!(eff_override.frontmatter.note_type, "ADR");
+        assert_eq!(eff_override.frontmatter.source_format, SourceFormat::FileUri);
+        assert_eq!(eff_override.frontmatter.max_tags, 6);
+        assert_eq!(eff_override.frontmatter.extra_tags, vec!["from-cli"]);
+        assert_eq!(eff_override.ocr, CliOcrMode::Force);
+        assert_eq!(eff_override.ocr_dpi, Some(200.0));
+        Ok(())
     }
 }
