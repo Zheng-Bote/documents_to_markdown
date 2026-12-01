@@ -149,7 +149,11 @@ macos-dmg: macos-app
 	@cp -R "$(APP_BUNDLE)" "$(DIST_DIR)/dmg-staging/"
 	@ln -s /Applications "$(DIST_DIR)/dmg-staging/Applications"
 	@cp templates/entity.md "$(DIST_DIR)/dmg-staging/entity.md" 2>/dev/null || true
-	@hdiutil create -volname "$(BUNDLE_NAME) v$(VERSION)" -srcfolder "$(DIST_DIR)/dmg-staging" -ov -format UDZO "$(DMG_PATH)"
+	@if diskutil image create from --help >/dev/null 2>&1; then \
+		diskutil image create from --volumeName "$(BUNDLE_NAME) v$(VERSION)" --format UDZO "$(DIST_DIR)/dmg-staging" "$(DMG_PATH)"; \
+	else \
+		hdiutil create -volname "$(BUNDLE_NAME) v$(VERSION)" -srcfolder "$(DIST_DIR)/dmg-staging" -ov -format UDZO "$(DMG_PATH)"; \
+	fi
 	@rm -rf "$(DIST_DIR)/dmg-staging"
 	@echo "==> macOS DMG created at: $(DMG_PATH)"
 
