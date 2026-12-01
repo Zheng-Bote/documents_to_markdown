@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `--preserve-frontmatter` to retain existing YAML frontmatter verbatim when refreshing converted Markdown bodies.
   - Added optional CLI overrides: `--type`, `--notebook`, `--status`, `--description`, `--tag`, and `--max-tags`.
   - Added `--source-format <relative|wikilink|file-uri|absolute>` (default `relative`) and optional `--vault-root <DIR>` for vault-relative Obsidian wikilinks (#3).
+  - Added `--frontmatter-template <PATH>` (and `DOCUMENTS_TO_MD_TEMPLATE` env fallback) to load custom external Obsidian/Templater YAML frontmatter templates while preserving custom properties and stripping comments/template body (#4).
 - Added Spec Kit issue template in `.github/ISSUE_TEMPLATE/feature_spec.md`.
 
 ### Fixed

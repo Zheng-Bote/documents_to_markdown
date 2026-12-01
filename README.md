@@ -98,6 +98,8 @@ Options:
       --source-format <FMT>  Format of `source` link in YAML frontmatter [default: relative]
                              [possible values: relative, wikilink, file-uri, absolute]
       --vault-root <DIR>     Optional Obsidian vault root directory (for vault-relative `--source-format wikilink` links)
+      --frontmatter-template <PATH>
+                             Path to an external Obsidian/Templater YAML frontmatter template file (also via `DOCUMENTS_TO_MD_TEMPLATE`)
   -v, --verbose              Verbose output (lists ignored duplicate formats, hardware plan, and OCR timings)
   -h, --help                 Print help (use `-h` for summary, `--help` for details)
   -V, --version              Print version information
