@@ -14,6 +14,11 @@ Copyright (c) 2024 Mendable Inc. / Firecrawl (https://github.com/firecrawl/pdf-i
 Licensed under the Apache License, Version 2.0 or MIT License.
 
 -------------------------------------------------------------------------------
+oar-ocr
+Copyright (c) 2024-2026 oar-ocr Contributors (https://github.com/GreatV/oar-ocr)
+Licensed under the Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
 PaddleOCR / PP-OCRv6
 Copyright (c) 2020 PaddlePaddle Authors (https://github.com/PaddlePaddle/PaddleOCR)
 Licensed under the Apache License, Version 2.0.
@@ -21,4 +26,29 @@ Licensed under the Apache License, Version 2.0.
 -------------------------------------------------------------------------------
 ONNX Runtime
 Copyright (c) Microsoft Corporation (https://github.com/microsoft/onnxruntime)
+Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+ort
+Copyright (c) pyke.io / ort Contributors (https://github.com/pykeio/ort)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+lopdf
+Copyright (c) Junfeng Liu and lopdf Contributors (https://github.com/J-F-Liu/lopdf)
+Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+chrono
+Copyright (c) Kang Seonghoon and chrono Contributors (https://github.com/chronotope/chrono)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+zip-rs
+Copyright (c) Mathijs van de Nes and zip-rs Contributors (https://github.com/zip-rs/zip2)
+Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+quick-xml
+Copyright (c) Johann Tuffe and quick-xml Contributors (https://github.com/tafia/quick-xml)
 Licensed under the MIT License.

@@ -5,11 +5,12 @@ All notable changes to `documents_to_md` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-01
 
 ### Added
 - **Automatic Obsidian YAML Frontmatter (`entity.md` schema)**:
   - Enabled by default for single-file, directory, and `--stdout` conversion (disable with `--no-frontmatter`).
+  - Bundled default/example template at `templates/entity.md` matching the built-in schema.
   - Populates `source` with the relative path from the generated `.md` file to the actually converted source file.
   - Automatically derives `title`, `notebook` (target folder), `creation date` (`YYYY-MM-DD HH:MM`), and Templater `modification date`.
   - Extracts `description` and up to 5 content `tags` offline from embedded document metadata (PDF `/Info`, OOXML `docProps/core.xml`, ODF `meta.xml`, EPUB `.opf`) and pure-Rust Markdown heuristics.
@@ -18,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added optional CLI overrides: `--type`, `--notebook`, `--status`, `--description`, `--tag`, and `--max-tags`.
   - Added `--source-format <relative|wikilink|file-uri|absolute>` (default `relative`) and optional `--vault-root <DIR>` for vault-relative Obsidian wikilinks (#3).
   - Added `--frontmatter-template <PATH>` (and `DOCUMENTS_TO_MD_TEMPLATE` env fallback) to load custom external Obsidian/Templater YAML frontmatter templates while preserving custom properties and stripping comments/template body (#4).
-- Added Spec Kit issue template in `.github/ISSUE_TEMPLATE/feature_spec.md`.
+- **Packaging & Release Tooling**:
+  - Added `make macos-dmg` target in `Makefile` to build a drag-and-drop macOS `.dmg` disk image containing `DocumentsToMd.app`, `/Applications` symlink, and `entity.md`.
+  - Bundled `templates/entity.md` inside `DocumentsToMd.app/Contents/Resources/templates/` and Linux distribution packages.
+  - Added Spec Kit issue template in `.github/ISSUE_TEMPLATE/feature_spec.md`.
+  - Updated `README.md`, `README_de.md`, and `NOTICE` with frontmatter documentation and third-party notices.
 
 ### Fixed
 - Gracefully handle `BrokenPipe` errors when piping `--stdout` output (e.g. `documents_to_md file.epub --stdout | head`).

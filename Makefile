@@ -30,6 +30,8 @@ ifeq ($(UNAME_S),Darwin)
     APP_CONTENTS:= $(APP_BUNDLE)/Contents
     APP_MACOS   := $(APP_CONTENTS)/MacOS
     APP_RES     := $(APP_CONTENTS)/Resources
+    DMG_NAME    := $(BUNDLE_NAME)-v$(VERSION)-macos-$(UNAME_M).dmg
+    DMG_PATH    := $(DIST_DIR)/$(DMG_NAME)
 else ifeq ($(UNAME_S),Linux)
     OS          := linux
     LINUX_DIST  := $(DIST_DIR)/$(APP_NAME)-$(VERSION)-linux-$(UNAME_M)
@@ -37,7 +39,7 @@ else
     OS          := unknown
 endif
 
-.PHONY: all build app macos-app linux-package install uninstall test clean distclean help info
+.PHONY: all build app macos-app macos-dmg linux-package install uninstall test clean distclean help info
 
 # Default target depending on host OS
 ifeq ($(OS),macos)
@@ -71,9 +73,10 @@ endif
 ## Build executable macOS Application Bundle (dist/DocumentsToMd.app)
 macos-app: build
 	@echo "==> Creating macOS application bundle: $(APP_BUNDLE)..."
-	@mkdir -p "$(APP_MACOS)" "$(APP_RES)"
+	@mkdir -p "$(APP_MACOS)" "$(APP_RES)/templates"
 	@cp "$(RELEASE_BIN)" "$(APP_MACOS)/$(APP_NAME)-bin"
 	@chmod +x "$(APP_MACOS)/$(APP_NAME)-bin"
+	@cp templates/entity.md "$(APP_RES)/templates/entity.md" 2>/dev/null || true
 	@printf '%s\n' \
 		'#!/usr/bin/env bash' \
 		'set -euo pipefail' \
@@ -138,6 +141,18 @@ macos-app: build
 	@echo "    - Run via Finder (double-click)"
 	@echo "    - Or CLI: $(APP_MACOS)/$(APP_NAME)-bin --help"
 
+## Build macOS drag-and-drop disk image (dist/DocumentsToMd-v<VERSION>-macos-<ARCH>.dmg)
+macos-dmg: macos-app
+	@echo "==> Creating macOS DMG: $(DMG_PATH)..."
+	@rm -rf "$(DIST_DIR)/dmg-staging" "$(DMG_PATH)"
+	@mkdir -p "$(DIST_DIR)/dmg-staging"
+	@cp -R "$(APP_BUNDLE)" "$(DIST_DIR)/dmg-staging/"
+	@ln -s /Applications "$(DIST_DIR)/dmg-staging/Applications"
+	@cp templates/entity.md "$(DIST_DIR)/dmg-staging/entity.md" 2>/dev/null || true
+	@hdiutil create -volname "$(BUNDLE_NAME) v$(VERSION)" -srcfolder "$(DIST_DIR)/dmg-staging" -ov -format UDZO "$(DMG_PATH)"
+	@rm -rf "$(DIST_DIR)/dmg-staging"
+	@echo "==> macOS DMG created at: $(DMG_PATH)"
+
 # ==============================================================================
 # Linux Targets (Extensible skeleton for Linux binary / Desktop / AppDir bundle)
 # ==============================================================================
@@ -149,6 +164,8 @@ linux-package: build
 	@cp "$(RELEASE_BIN)" "$(LINUX_DIST)/bin/$(APP_NAME)"
 	@chmod +x "$(LINUX_DIST)/bin/$(APP_NAME)"
 	@cp README.md README_de.md CHANGELOG.md NOTICE "$(LINUX_DIST)/share/doc/$(APP_NAME)/" 2>/dev/null || true
+	@mkdir -p "$(LINUX_DIST)/share/doc/$(APP_NAME)/templates"
+	@cp templates/entity.md "$(LINUX_DIST)/share/doc/$(APP_NAME)/templates/" 2>/dev/null || true
 	@printf '%s\n' \
 		'[Desktop Entry]' \
 		'Type=Application' \
@@ -241,6 +258,7 @@ help:
 	@echo "  build          Run 'cargo build --release'"
 	@echo "  app            Build OS-native application bundle (macOS .app or Linux package)"
 	@echo "  macos-app      Create executable macOS app bundle ($(DIST_DIR)/$(BUNDLE_NAME).app)"
+	@echo "  macos-dmg      Create macOS drag-and-drop disk image ($(DIST_DIR)/$(BUNDLE_NAME)-v$(VERSION)-macos-$(UNAME_M).dmg)"
 	@echo "  linux-package  Create Linux distribution directory with .desktop entry"
 	@echo "  install        Install CLI binary & App into user space ($(INSTALL_BIN_DIR) & $(INSTALL_APP_DIR))"
 	@echo "  uninstall      Remove installed CLI binary & App from user space"
