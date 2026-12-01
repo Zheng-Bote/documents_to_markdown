@@ -81,6 +81,24 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 - **Safe Re-Conversion (`--preserve-frontmatter`):** Retains your existing manually curated YAML frontmatter verbatim when updating the converted Markdown body below it.
 - **Flexible `source` Linking (`--source-format`):** Choose between `relative` (default), `wikilink` (optionally vault-relative via `--vault-root`), RFC 3986 percent-encoded `file-uri`, or `absolute`.
 - **Custom Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** Copy and customize [`templates/entity.md`](templates/entity.md) to add your own YAML properties; comments and template body text below `---` are stripped automatically.
+- **Persistent TOML Configuration (`--config` / `--no-config`):** Store recurring defaults in `~/.config/documents_to_md/config.toml` (user-wide) and/or `./.documents_to_md.toml` (project-local). Precedence order is `CLI flags > environment variables > local config > user config > built-in defaults`:
+  ```toml
+  recursive = true
+
+  [frontmatter]
+  preserve_frontmatter = true
+  source_format = "wikilink"
+  vault_root = "~/Documents/obsidian-vault"
+  template = "templates/entity.md"
+  max_tags = 5
+
+  [ocr]
+  mode = "auto"
+  offline = false
+
+  [hardware]
+  profile = "auto"
+  ```
 
 ---
 
@@ -126,6 +144,8 @@ Options:
       --hw-profile <PROFILE> Hardware profile for SIMD / threading / GPU tuning [default: auto]
                              [possible values: auto, intel-6c-64g-8vram, mac-m1-32g, mac-m5-max-64g, cpu-simd]
       --hw-info              Display detected computer hardware (CPU, SIMD, RAM, GPU/VRAM) and tuning plan
+      --config <PATH>        Path to an explicit TOML configuration file (overrides auto-discovered config files)
+      --no-config            Ignore all auto-discovered TOML configuration files
       --no-frontmatter       Disable automatic YAML frontmatter generation (enabled by default)
       --preserve-frontmatter Preserve existing YAML frontmatter when overwriting target `.md` files (updates body only)
       --type <TYPE>          Note `type` field in generated YAML frontmatter [default: Reference]
