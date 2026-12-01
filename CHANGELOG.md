@@ -5,6 +5,11 @@ All notable changes to `documents_to_md` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Updated `Makefile` target `macos-dmg` to use `diskutil image create from --volumeName ... --format UDZO` on modern macOS (eliminating `hdiutil create` deprecation warnings) with automatic fallback to `hdiutil create` on older macOS releases (#7).
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
