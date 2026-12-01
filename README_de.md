@@ -80,6 +80,7 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 
 - **Offline-Metadaten & Heuristiken:** Liest eingebettete Dokument-Metadaten aus PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`) und EPUB (`.opf`) und nutzt als Fallback Pure-Rust-Heuristiken (inkl. PDF-De-Hyphenation, DE/EN-Vorspann-Filterung und gewichteter Überschriften-/Titel-Bigramm-Tag-Extraktion).
 - **Sichere Re-Konvertierung (`--preserve-frontmatter`):** Behält manuell gepflegtes YAML-Frontmatter unverändert bei und aktualisiert nur den Markdown-Inhalt darunter.
+- **Direktes Frontmatter-Update (`--update-frontmatter <missing|fill-empty>`):** Ergänzt fehlendes Frontmatter (`missing`) oder füllt fehlende Schema-Keys und leere Felder (`fill-empty`) direkt in bestehenden `.md`-Dateien (Einzeldatei oder rekursiver Ordner) nach – ganz ohne Neu-Konvertierung von PDF/Office. Verknüpft automatisch passende Originaldateien im selben Ordner oder via `--source-dir <ORDNER>` nach Format-Priorität.
 - **Flexibles `source`-Format (`--source-format`):** Wahl zwischen `relative` (Standard), `wikilink` (optional Vault-relativ über `--vault-root`), RFC-3986-kodierter `file-uri` oder `absolute`.
 - **Eigene Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** [`templates/entity.md`](templates/entity.md) kopieren und beliebig um eigene Properties erweitern; Kommentare sowie Template-Body unterhalb von `---` werden automatisch entfernt.
 - **Persistente TOML-Konfiguration (`--config` / `--no-config`):** Wiederkehrende Standardwerte lassen sich in `~/.config/documents_to_md/config.toml` (benutzerweit) und/oder `./.documents_to_md.toml` (projektlokal) ablegen. Priorität: `CLI-Flags > Umgebungsvariablen > lokale Config > User-Config > Standardwerte`:
@@ -156,6 +157,9 @@ Options:
       --no-config            Automatisch erkannte TOML-Konfigurationsdateien ignorieren
       --no-frontmatter       Automatische YAML-Frontmatter-Erzeugung deaktivieren (standardmäßig aktiv)
       --preserve-frontmatter Bestehendes YAML-Frontmatter beim Überschreiben vorhandener `.md`-Dateien erhalten (aktualisiert nur den Inhalt)
+      --update-frontmatter <MODUS>
+                             Fehlendes Frontmatter (`missing`) oder fehlende/leere Felder (`fill-empty`) direkt in `.md`-Dateien ergänzen
+      --source-dir <ORDNER>  Optionaler Ordner mit Originaldateien zur `source`-Verknüpfung bei `--update-frontmatter`
       --type <TYPE>          Feld `type` im YAML-Frontmatter [Standard: Reference]
       --notebook <NAME>      Feld `notebook` im YAML-Frontmatter überschreiben (Standard: Name des Zielordners)
       --status <STATUS>      Optionales Feld `status` im YAML-Frontmatter
@@ -203,4 +207,7 @@ Options:
 
 # 8. Description & Tags optional per lokalem Ollama-Modell anreichern (Opt-in)
 ./target/release/documents_to_md handbook.pdf --ollama-model qwen2.5:7b
+
+# 9. Fehlendes oder leeres Frontmatter direkt in bestehenden .md-Dateien nachpflegen
+./target/release/documents_to_md ./vault/notes -r --update-frontmatter fill-empty --source-dir ./originals --dry-run
 ```

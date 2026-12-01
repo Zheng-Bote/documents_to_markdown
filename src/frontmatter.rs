@@ -26,6 +26,30 @@ pub const DEFAULT_NOTE_TYPE: &str = "Reference";
 /// Default maximum number of auto-extracted content tags.
 pub const DEFAULT_MAX_TAGS: usize = 5;
 
+/// Controls how `--update-frontmatter` operates on existing Markdown files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateFrontmatterMode {
+    /// Add YAML frontmatter only to `.md` files that currently lack a frontmatter block
+    Missing,
+    /// Add missing frontmatter and backfill missing schema keys or empty values (`""`, `[]`, blank)
+    /// in existing frontmatter without overwriting curated non-empty properties
+    FillEmpty,
+}
+
+/// Outcome of running `--update-frontmatter` on an existing `.md` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontmatterUpdateOutcome {
+    /// File had no frontmatter; a full YAML frontmatter block was prepended.
+    Added(String),
+    /// Existing frontmatter had missing keys appended and/or empty fields backfilled.
+    Updated {
+        content: String,
+        updated_fields: Vec<String>,
+    },
+    /// File already satisfied the requested mode; no disk write required.
+    Unchanged,
+}
+
 /// Controls how the `source` field in YAML frontmatter links to the original file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum SourceFormat {
@@ -404,29 +428,36 @@ fn combine_frontmatter_and_body(yaml_block: &str, markdown: &str) -> String {
     }
 }
 
-/// Extracts a leading YAML frontmatter block (`---\n...\n---`) verbatim from an
-/// existing Markdown document. Returns `None` if no valid frontmatter block exists.
-pub fn extract_existing_frontmatter(existing_markdown: &str) -> Option<String> {
-    let content = existing_markdown.strip_prefix('\u{FEFF}').unwrap_or(existing_markdown);
+/// Splits a Markdown document into `(Some(frontmatter_block), remaining_body)` if a valid
+/// leading YAML frontmatter block (`---\n...\n---`) is present, or `(None, original)` otherwise.
+pub fn split_existing_frontmatter(existing_markdown: &str) -> (Option<String>, &str) {
+    let content = existing_markdown
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(existing_markdown);
 
     let mut lines = content.split_inclusive('\n');
-    let first_line = lines.next()?;
+    let Some(first_line) = lines.next() else {
+        return (None, content);
+    };
     let first_trimmed = first_line.trim_end_matches(['\r', '\n']).trim_end();
     if first_trimmed != "---" {
-        return None;
+        return (None, content);
     }
 
     let mut collected = String::from(first_line);
+    let mut consumed_bytes = first_line.len();
     let mut has_yaml_key = false;
 
     for line in lines {
+        consumed_bytes += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim_end();
         if trimmed == "---" || trimmed == "..." {
             if !has_yaml_key {
-                return None;
+                return (None, content);
             }
             collected.push_str(trimmed);
-            return Some(collected);
+            let body = &content[consumed_bytes..];
+            return (Some(collected), body);
         }
 
         let stripped = trimmed.trim_start();
@@ -436,7 +467,292 @@ pub fn extract_existing_frontmatter(existing_markdown: &str) -> Option<String> {
         collected.push_str(line);
     }
 
-    None
+    (None, content)
+}
+
+/// Extracts a leading YAML frontmatter block (`---\n...\n---`) verbatim from an
+/// existing Markdown document. Returns `None` if no valid frontmatter block exists.
+pub fn extract_existing_frontmatter(existing_markdown: &str) -> Option<String> {
+    split_existing_frontmatter(existing_markdown).0
+}
+
+/// Inspects an existing Markdown document and adds missing YAML frontmatter (`Missing`)
+/// or backfills missing schema keys and empty values (`FillEmpty`) without re-converting
+/// the original source document or overwriting curated non-empty user fields.
+pub fn update_markdown_frontmatter(
+    existing_markdown: &str,
+    md_path: &Path,
+    matched_source: Option<&Path>,
+    mode: UpdateFrontmatterMode,
+    options: &FrontmatterOptions,
+) -> FrontmatterUpdateOutcome {
+    let creation_date = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    update_markdown_frontmatter_with_timestamp(
+        existing_markdown,
+        md_path,
+        matched_source,
+        mode,
+        options,
+        creation_date,
+    )
+}
+
+fn update_markdown_frontmatter_with_timestamp(
+    existing_markdown: &str,
+    md_path: &Path,
+    matched_source: Option<&Path>,
+    mode: UpdateFrontmatterMode,
+    options: &FrontmatterOptions,
+    creation_date: String,
+) -> FrontmatterUpdateOutcome {
+    let (existing_fm, body) = split_existing_frontmatter(existing_markdown);
+
+    let Some(existing_yaml) = existing_fm else {
+        // No frontmatter yet -> generate complete frontmatter block in both modes
+        let data = build_frontmatter_data_inner(
+            body,
+            matched_source,
+            Some(md_path),
+            options,
+            creation_date,
+            true,
+            true,
+        );
+        let yaml = render_frontmatter_block(&data, options);
+        return FrontmatterUpdateOutcome::Added(combine_frontmatter_and_body(&yaml, body));
+    };
+
+    if mode == UpdateFrontmatterMode::Missing {
+        return FrontmatterUpdateOutcome::Unchanged;
+    }
+
+    // Mode == FillEmpty: inspect existing YAML to see which keys are present / empty
+    let existing_entries = parse_top_level_yaml_keys(&existing_yaml);
+    let need_description = existing_entries
+        .get("description")
+        .is_none_or(|state| state.is_empty);
+    let need_tags = existing_entries
+        .get("tags")
+        .is_none_or(|state| state.is_empty);
+
+    let data = build_frontmatter_data_inner(
+        body,
+        matched_source,
+        Some(md_path),
+        options,
+        creation_date,
+        need_description,
+        need_tags,
+    );
+    let target_yaml = render_frontmatter_block(&data, options);
+
+    match merge_fill_empty_frontmatter(&existing_yaml, &target_yaml, options) {
+        Some((merged_yaml, updated_fields)) => {
+            let content = reattach_frontmatter_and_original_body(&merged_yaml, body);
+            FrontmatterUpdateOutcome::Updated {
+                content,
+                updated_fields,
+            }
+        }
+        None => FrontmatterUpdateOutcome::Unchanged,
+    }
+}
+
+fn render_frontmatter_block(data: &FrontmatterData, options: &FrontmatterOptions) -> String {
+    match &options.template {
+        Some(template) => template.render(data, options),
+        None => data.render_yaml(),
+    }
+}
+
+fn reattach_frontmatter_and_original_body(yaml_block: &str, original_body: &str) -> String {
+    if original_body.is_empty() {
+        format!("{yaml_block}\n")
+    } else if original_body.starts_with('\n') || original_body.starts_with("\r\n") {
+        format!("{yaml_block}\n{original_body}")
+    } else {
+        format!("{yaml_block}\n\n{original_body}")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExistingKeyState {
+    is_empty: bool,
+}
+
+fn canonical_yaml_key(raw_key: &str) -> String {
+    match raw_key.trim().to_ascii_lowercase().as_str() {
+        "creation_date" | "creation date" => "creation date".to_string(),
+        "modification_date" | "modification date" => "modification date".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_top_level_yaml_keys(yaml_block: &str) -> HashMap<String, ExistingKeyState> {
+    let lines: Vec<&str> = yaml_block.lines().collect();
+    let inner = if lines.len() >= 2 {
+        &lines[1..lines.len() - 1]
+    } else {
+        &[]
+    };
+
+    let mut map = HashMap::new();
+    for (idx, line) in inner.iter().enumerate() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let canon = canonical_yaml_key(raw_key);
+        let has_block_children = has_indented_children(inner, idx);
+        let is_empty = is_yaml_value_empty(raw_val, has_block_children);
+        map.insert(canon, ExistingKeyState { is_empty });
+    }
+    map
+}
+
+fn has_indented_children(lines: &[&str], key_idx: usize) -> bool {
+    for next_line in &lines[key_idx + 1..] {
+        let trimmed = next_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return next_line.starts_with(' ') || next_line.starts_with('\t');
+    }
+    false
+}
+
+fn is_yaml_value_empty(raw_val: &str, has_block_children: bool) -> bool {
+    if has_block_children {
+        return false;
+    }
+    let val = raw_val.trim();
+    val.is_empty()
+        || val == "\"\""
+        || val == "''"
+        || val == "[]"
+        || val == "{}"
+        || val.eq_ignore_ascii_case("null")
+        || val == "~"
+}
+
+/// Backfills empty fillable keys in `existing_yaml` and appends missing schema/template
+/// keys from `target_yaml` without overwriting any curated non-empty user values.
+fn merge_fill_empty_frontmatter(
+    existing_yaml: &str,
+    target_yaml: &str,
+    options: &FrontmatterOptions,
+) -> Option<(String, Vec<String>)> {
+    // Parse target schema entries in exact order
+    let target_lines: Vec<&str> = target_yaml.lines().collect();
+    let target_inner = if target_lines.len() >= 2 {
+        &target_lines[1..target_lines.len() - 1]
+    } else {
+        return None;
+    };
+
+    let mut target_ordered: Vec<(String, String, String)> = Vec::new(); // (canon_key, raw_key, rendered_val)
+    let mut target_by_key: HashMap<String, (String, String)> = HashMap::new();
+
+    for line in target_inner {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let canon = canonical_yaml_key(raw_key);
+        let val_trimmed = raw_val.trim().to_string();
+        target_by_key.insert(canon.clone(), (raw_key.trim().to_string(), val_trimmed.clone()));
+        target_ordered.push((canon, raw_key.trim().to_string(), val_trimmed));
+    }
+
+    let existing_lines: Vec<&str> = existing_yaml.lines().collect();
+    if existing_lines.len() < 2 {
+        return None;
+    }
+    let open_delim = existing_lines[0].trim_end_matches('\r');
+    let close_delim = existing_lines[existing_lines.len() - 1].trim_end_matches('\r');
+    let existing_inner = &existing_lines[1..existing_lines.len() - 1];
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(existing_lines.len() + target_ordered.len());
+    out_lines.push(open_delim.to_string());
+
+    let mut present_keys: HashSet<String> = HashSet::new();
+    let mut updated_fields: Vec<String> = Vec::new();
+
+    for (idx, line) in existing_inner.iter().enumerate() {
+        let clean_line = line.trim_end_matches('\r');
+        if clean_line.starts_with(' ') || clean_line.starts_with('\t') {
+            out_lines.push(clean_line.to_string());
+            continue;
+        }
+        let trimmed = clean_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(clean_line.to_string());
+            continue;
+        }
+        let Some((raw_key, raw_val)) = clean_line.split_once(':') else {
+            out_lines.push(clean_line.to_string());
+            continue;
+        };
+
+        let canon = canonical_yaml_key(raw_key);
+        present_keys.insert(canon.clone());
+
+        let has_children = has_indented_children(existing_inner, idx);
+        let is_empty = is_yaml_value_empty(raw_val, has_children);
+
+        if is_empty
+            && is_backfillable_when_empty(&canon, options)
+            && let Some((_, target_val)) = target_by_key.get(&canon)
+            && !is_yaml_value_empty(target_val, false)
+        {
+            out_lines.push(format!("{raw_key}: {target_val}"));
+            updated_fields.push(raw_key.trim().to_string());
+        } else {
+            out_lines.push(clean_line.to_string());
+        }
+    }
+
+    // Append any schema/template keys that are completely missing from the existing frontmatter
+    for (canon, raw_key, target_val) in target_ordered {
+        if !present_keys.contains(&canon) {
+            if target_val.is_empty() {
+                out_lines.push(format!("{raw_key}: \"\""));
+            } else {
+                out_lines.push(format!("{raw_key}: {target_val}"));
+            }
+            updated_fields.push(raw_key);
+        }
+    }
+
+    if updated_fields.is_empty() {
+        return None;
+    }
+
+    out_lines.push(close_delim.to_string());
+    Some((out_lines.join("\n"), updated_fields))
+}
+
+fn is_backfillable_when_empty(canon_key: &str, options: &FrontmatterOptions) -> bool {
+    match canon_key {
+        "type"
+        | "title"
+        | "description"
+        | "notebook"
+        | "tags"
+        | "source"
+        | "creation date"
+        | "modification date" => true,
+        "status" => options.status_explicit,
+        _ => false,
+    }
 }
 
 /// Computes all frontmatter fields for a document.
@@ -447,35 +763,49 @@ pub fn build_frontmatter_data(
     options: &FrontmatterOptions,
 ) -> FrontmatterData {
     let creation_date = Local::now().format("%Y-%m-%d %H:%M").to_string();
-    build_frontmatter_data_with_timestamp(
+    build_frontmatter_data_inner(
         markdown,
-        source_path,
+        Some(source_path),
         output_path,
         options,
         creation_date,
+        true,
+        true,
     )
 }
 
-fn build_frontmatter_data_with_timestamp(
+fn build_frontmatter_data_inner(
     markdown: &str,
-    source_path: &Path,
+    source_path: Option<&Path>,
     output_path: Option<&Path>,
     options: &FrontmatterOptions,
     creation_date: String,
+    compute_description: bool,
+    compute_tags: bool,
 ) -> FrontmatterData {
-    let title = resolve_title(source_path, output_path);
-    let notebook = resolve_notebook(source_path, output_path, options.notebook.as_deref());
-    let source = format_source_link(
-        source_path,
+    let fallback_path = output_path.or(source_path).unwrap_or_else(|| Path::new(""));
+    let title = resolve_title(source_path.unwrap_or(fallback_path), output_path);
+    let notebook = resolve_notebook(
+        source_path.unwrap_or(fallback_path),
         output_path,
-        options.source_format,
-        options.vault_root.as_deref(),
+        options.notebook.as_deref(),
     );
-    let doc_meta = extract_document_metadata(source_path);
+    let source = match source_path {
+        Some(src) => format_source_link(
+            src,
+            output_path,
+            options.source_format,
+            options.vault_root.as_deref(),
+        ),
+        None => String::new(),
+    };
+    let doc_meta = source_path
+        .map(extract_document_metadata)
+        .unwrap_or_default();
 
-    // Optional, strictly opt-in local Ollama enrichment (skipped if CLI overrides cover both fields)
-    let needs_description = options.description.is_none();
-    let needs_tags = options.max_tags > options.extra_tags.len();
+    // Optional, strictly opt-in local Ollama enrichment (skipped if not needed or covered by CLI overrides)
+    let needs_description = compute_description && options.description.is_none();
+    let needs_tags = compute_tags && options.max_tags > options.extra_tags.len();
     let ollama_result = if let Some(ref ollama_cfg) = options.ollama
         && (needs_description || needs_tags)
     {
@@ -499,33 +829,41 @@ fn build_frontmatter_data_with_timestamp(
         .map(clean_metadata_description)
         .filter(|s| !s.is_empty());
 
-    let description = match &options.description {
-        Some(custom) => collapse_whitespace(custom),
-        None => ollama_description
-            .or_else(|| {
-                doc_meta
-                    .description
-                    .as_deref()
-                    .map(clean_metadata_description)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| extract_description_from_markdown(markdown, &title)),
+    let description = if !compute_description {
+        String::new()
+    } else {
+        match &options.description {
+            Some(custom) => collapse_whitespace(custom),
+            None => ollama_description
+                .or_else(|| {
+                    doc_meta
+                        .description
+                        .as_deref()
+                        .map(clean_metadata_description)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| extract_description_from_markdown(markdown, &title)),
+        }
     };
 
     // Priority for tags: explicit CLI --tag > Ollama tags (if enabled) > embedded metadata > offline heuristics
-    let mut combined_keywords = Vec::new();
-    if let Some(ref res) = ollama_result {
-        combined_keywords.extend(res.tags.iter().cloned());
-    }
-    combined_keywords.extend(doc_meta.keywords.iter().cloned());
+    let tags = if !compute_tags {
+        Vec::new()
+    } else {
+        let mut combined_keywords = Vec::new();
+        if let Some(ref res) = ollama_result {
+            combined_keywords.extend(res.tags.iter().cloned());
+        }
+        combined_keywords.extend(doc_meta.keywords.iter().cloned());
 
-    let tags = extract_tags(
-        markdown,
-        &title,
-        &combined_keywords,
-        &options.extra_tags,
-        options.max_tags,
-    );
+        extract_tags(
+            markdown,
+            &title,
+            &combined_keywords,
+            &options.extra_tags,
+            options.max_tags,
+        )
+    };
 
     FrontmatterData {
         note_type: if options.note_type.trim().is_empty() {
@@ -3046,5 +3384,166 @@ Private local AI search engines combine BM25 ranking with vector embeddings for 
 
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_update_frontmatter_missing_and_fill_empty_modes() -> anyhow::Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "documents_to_md_update_fm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("notes"))?;
+
+        let md_path = temp_dir.join("notes/Local_AI_Search.md");
+        let src_path = temp_dir.join("notes/Local_AI_Search.epub");
+        File::create(&src_path)?;
+
+        let plain_md = "\
+# Local AI Search
+
+## Hybrid Vector Search
+
+Private local AI search engines combine BM25 ranking with vector embeddings for fast offline retrieval.
+";
+        let opts = FrontmatterOptions::default();
+
+        // 1. Missing mode adds full frontmatter when none exists
+        let added = update_markdown_frontmatter_with_timestamp(
+            plain_md,
+            &md_path,
+            Some(&src_path),
+            UpdateFrontmatterMode::Missing,
+            &opts,
+            "2026-12-01 16:50".to_string(),
+        );
+        let added_content = match added {
+            FrontmatterUpdateOutcome::Added(c) => c,
+            other => panic!("Expected Added, got {other:?}"),
+        };
+        assert!(added_content.starts_with("---\ntype: Reference\n"));
+        assert!(added_content.contains("title: \"Local_AI_Search\"\n"));
+        assert!(added_content.contains("notebook: \"notes\"\n"));
+        assert!(added_content.contains("source: \"Local_AI_Search.epub\"\n"));
+        assert!(added_content.contains("creation date: 2026-12-01 16:50\n"));
+
+        // 2. Missing mode skips files that already have frontmatter
+        let skip_existing_fm = update_markdown_frontmatter_with_timestamp(
+            &added_content,
+            &md_path,
+            Some(&src_path),
+            UpdateFrontmatterMode::Missing,
+            &opts,
+            "2026-12-01 16:55".to_string(),
+        );
+        assert_eq!(skip_existing_fm, FrontmatterUpdateOutcome::Unchanged);
+
+        // 3. FillEmpty mode is idempotent on already-complete frontmatter
+        let already_complete = update_markdown_frontmatter_with_timestamp(
+            &added_content,
+            &md_path,
+            Some(&src_path),
+            UpdateFrontmatterMode::FillEmpty,
+            &opts,
+            "2026-12-01 16:55".to_string(),
+        );
+        assert_eq!(already_complete, FrontmatterUpdateOutcome::Unchanged);
+
+        // 4. FillEmpty mode preserves curated non-empty fields, comments, multi-line lists,
+        //    and custom keys, while filling ONLY empty fields and appending missing schema keys
+        let partial_md = "\
+---
+type: ADR
+# Curated note header
+title: \"Custom Curated Title\"
+description: \"\"
+tags:
+  - curated-tag
+uses: [Auth Service]
+custom_owner: \"platform\"
+source: \"\"
+---
+
+# Local AI Search
+
+Private local AI search engines combine BM25 ranking with vector embeddings for fast offline retrieval.
+";
+        let updated = update_markdown_frontmatter_with_timestamp(
+            partial_md,
+            &md_path,
+            Some(&src_path),
+            UpdateFrontmatterMode::FillEmpty,
+            &opts,
+            "2026-12-01 16:55".to_string(),
+        );
+        let (merged_content, updated_fields) = match updated {
+            FrontmatterUpdateOutcome::Updated {
+                content,
+                updated_fields,
+            } => (content, updated_fields),
+            other => panic!("Expected Updated, got {other:?}"),
+        };
+
+        // Curated fields preserved verbatim
+        assert!(merged_content.contains("type: ADR\n"));
+        assert!(merged_content.contains("# Curated note header\n"));
+        assert!(merged_content.contains("title: \"Custom Curated Title\"\n"));
+        assert!(merged_content.contains("tags:\n  - curated-tag\n"));
+        assert!(merged_content.contains("uses: [Auth Service]\n"));
+        assert!(merged_content.contains("custom_owner: \"platform\"\n"));
+
+        // Empty fields backfilled
+        assert!(merged_content.contains(
+            "description: \"Private local AI search engines combine BM25 ranking with vector embeddings for fast offline retrieval.\"\n"
+        ));
+        assert!(merged_content.contains("source: \"Local_AI_Search.epub\"\n"));
+        assert!(updated_fields.contains(&"description".to_string()));
+        assert!(updated_fields.contains(&"source".to_string()));
+        assert!(!updated_fields.contains(&"tags".to_string())); // multi-line tags preserved!
+
+        // Missing schema keys appended
+        assert!(merged_content.contains("notebook: \"notes\"\n"));
+        assert!(merged_content.contains("depends_on: []\n"));
+        assert!(merged_content.contains("creation date: 2026-12-01 16:55\n"));
+
+        // Running FillEmpty a second time is a no-op (Unchanged)
+        let second_pass = update_markdown_frontmatter_with_timestamp(
+            &merged_content,
+            &md_path,
+            Some(&src_path),
+            UpdateFrontmatterMode::FillEmpty,
+            &opts,
+            "2026-12-01 17:00".to_string(),
+        );
+        assert_eq!(second_pass, FrontmatterUpdateOutcome::Unchanged);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_frontmatter_without_source_leaves_source_empty() {
+        let md_path = Path::new("/tmp/notes/Standalone_Note.md");
+        let md = "# Standalone Note\n\nThis note was written directly in Obsidian without an external PDF source.\n";
+        let opts = FrontmatterOptions::default();
+
+        let res = update_markdown_frontmatter_with_timestamp(
+            md,
+            md_path,
+            None,
+            UpdateFrontmatterMode::Missing,
+            &opts,
+            "2026-12-01 16:55".to_string(),
+        );
+        match res {
+            FrontmatterUpdateOutcome::Added(out) => {
+                assert!(out.contains("title: \"Standalone_Note\"\n"));
+                assert!(out.contains("source: \"\"\n"));
+                assert!(out.contains(
+                    "description: \"This note was written directly in Obsidian without an external PDF source.\"\n"
+                ));
+            }
+            other => panic!("Expected Added, got {other:?}"),
+        }
     }
 }

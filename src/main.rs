@@ -16,8 +16,9 @@ use walkdir::WalkDir;
 
 use crate::config::AppConfig;
 use crate::frontmatter::{
-    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, FrontmatterTemplate, SourceFormat,
-    apply_frontmatter_with_status,
+    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, FrontmatterTemplate,
+    FrontmatterUpdateOutcome, SourceFormat, UpdateFrontmatterMode, apply_frontmatter_with_status,
+    update_markdown_frontmatter,
 };
 use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
 use crate::ollama::OllamaConfig;
@@ -145,6 +146,19 @@ struct Cli {
     #[arg(long, conflicts_with = "skip_existing")]
     preserve_frontmatter: bool,
 
+    /// Backfill missing YAML frontmatter (`missing`) or missing/empty fields (`fill-empty`) directly in existing `.md` files without re-converting source documents
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        conflicts_with_all = ["no_frontmatter", "preserve_frontmatter", "skip_existing", "stdout"]
+    )]
+    update_frontmatter: Option<UpdateFrontmatterMode>,
+
+    /// Optional directory containing original source documents to link `source` and read metadata during `--update-frontmatter`
+    #[arg(long, value_name = "DIR")]
+    source_dir: Option<PathBuf>,
+
     /// Note `type` field in generated YAML frontmatter (default: `Reference`)
     #[arg(long = "type", value_name = "TYPE")]
     note_type: Option<String>,
@@ -220,6 +234,8 @@ struct EffectiveSettings {
     ocr_offline: bool,
     hw_profile: HardwareProfilePreset,
     verbose: bool,
+    update_frontmatter: Option<UpdateFrontmatterMode>,
+    source_dir: Option<PathBuf>,
     frontmatter: FrontmatterOptions,
     loaded_config_paths: Vec<PathBuf>,
 }
@@ -328,6 +344,8 @@ impl Cli {
                 .or(cfg.hw_profile)
                 .unwrap_or(HardwareProfilePreset::Auto),
             verbose: self.verbose || cfg.verbose.unwrap_or(false),
+            update_frontmatter: self.update_frontmatter,
+            source_dir: self.source_dir.clone().or_else(|| cfg.source_dir.clone()),
             frontmatter,
             loaded_config_paths: cfg.loaded_paths.clone(),
         })
@@ -835,6 +853,285 @@ fn convert_directory(
     Ok(error_count == 0)
 }
 
+fn is_markdown_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+/// Finds the highest-priority original source document matching `md_path`'s file stem
+/// in `search_dir` (e.g. `report.docx` > `report.epub` > `report.pdf`).
+fn find_best_source_in_dir(search_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(search_dir).ok()?;
+    let mut best: Option<(PathBuf, u8)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(priority) = path_priority(&path) else {
+            continue;
+        };
+        let Some(cand_stem) = path.file_stem().map(|s| s.to_string_lossy()) else {
+            continue;
+        };
+        if cand_stem != stem {
+            continue;
+        }
+
+        let replace = match &best {
+            None => true,
+            Some((best_path, best_prio)) => {
+                priority > *best_prio || (priority == *best_prio && path < *best_path)
+            }
+        };
+        if replace {
+            best = Some((path, priority));
+        }
+    }
+
+    best.map(|(p, _)| p)
+}
+
+/// Locates a matching original source file for `md_path` in `--source-dir` (checking
+/// the matching relative subfolder first, then root) or next to `md_path` itself.
+fn find_matching_source_document(
+    md_path: &Path,
+    base_md_dir: Option<&Path>,
+    source_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let stem = md_path.file_stem()?.to_string_lossy();
+
+    if let Some(src_root) = source_dir {
+        if let Some(md_root) = base_md_dir
+            && let Some(md_parent) = md_path.parent()
+            && let Ok(rel_dir) = md_parent.strip_prefix(md_root)
+            && !rel_dir.as_os_str().is_empty()
+        {
+            let mirrored_dir = src_root.join(rel_dir);
+            if mirrored_dir.is_dir()
+                && let Some(found) = find_best_source_in_dir(&mirrored_dir, &stem)
+            {
+                return Some(found);
+            }
+        }
+        return find_best_source_in_dir(src_root, &stem);
+    }
+
+    let parent = md_path.parent()?;
+    let search_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    find_best_source_in_dir(search_dir, &stem)
+}
+
+fn update_frontmatter_single_file(
+    settings: &EffectiveSettings,
+    md_path: &Path,
+    mode: UpdateFrontmatterMode,
+) -> Result<()> {
+    if !is_markdown_file(md_path) {
+        bail!(
+            "--update-frontmatter expects a `.md` file or directory, got: {}",
+            md_path.display()
+        );
+    }
+
+    let content = fs::read_to_string(md_path)
+        .with_context(|| format!("Could not read Markdown file {}", md_path.display()))?;
+    let matched_source =
+        find_matching_source_document(md_path, None, settings.source_dir.as_deref());
+
+    if settings.verbose
+        && let Some(ref src) = matched_source
+    {
+        println!(
+            "Info: Matched source document for {} -> {}",
+            md_path.display(),
+            src.display()
+        );
+    }
+
+    match update_markdown_frontmatter(
+        &content,
+        md_path,
+        matched_source.as_deref(),
+        mode,
+        &settings.frontmatter,
+    ) {
+        FrontmatterUpdateOutcome::Added(new_content) => {
+            if settings.dry_run {
+                println!(
+                    "[DRY-RUN] Would add missing frontmatter to {}",
+                    md_path.display()
+                );
+            } else {
+                fs::write(md_path, new_content).with_context(|| {
+                    format!("Could not write updated Markdown file {}", md_path.display())
+                })?;
+                println!("Added frontmatter: {}", md_path.display());
+            }
+        }
+        FrontmatterUpdateOutcome::Updated {
+            content: new_content,
+            updated_fields,
+        } => {
+            if settings.dry_run {
+                println!(
+                    "[DRY-RUN] Would update frontmatter in {} (fields: {})",
+                    md_path.display(),
+                    updated_fields.join(", ")
+                );
+            } else {
+                fs::write(md_path, new_content).with_context(|| {
+                    format!("Could not write updated Markdown file {}", md_path.display())
+                })?;
+                println!(
+                    "Updated frontmatter: {} (fields: {})",
+                    md_path.display(),
+                    updated_fields.join(", ")
+                );
+            }
+        }
+        FrontmatterUpdateOutcome::Unchanged => {
+            if settings.verbose || settings.dry_run {
+                println!("Unchanged: {}", md_path.display());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn update_frontmatter_directory(
+    settings: &EffectiveSettings,
+    input_dir: &Path,
+    mode: UpdateFrontmatterMode,
+) -> Result<bool> {
+    let max_depth = if settings.recursive { usize::MAX } else { 1 };
+    let mut md_files: Vec<PathBuf> = WalkDir::new(input_dir)
+        .max_depth(max_depth)
+        .follow_links(true)
+        .into_iter()
+        .filter_map(|e| match e {
+            Ok(entry) => Some(entry.into_path()),
+            Err(err) => {
+                eprintln!("Warning: Could not read directory entry: {err}");
+                None
+            }
+        })
+        .filter(|p| is_markdown_file(p))
+        .collect();
+    md_files.sort();
+
+    if md_files.is_empty() {
+        println!(
+            "No Markdown (.md) files found in {}{}.",
+            input_dir.display(),
+            if settings.recursive {
+                " (recursive)"
+            } else {
+                " (non-recursive, use -r for subfolders)"
+            }
+        );
+        return Ok(true);
+    }
+
+    let mut added_count = 0usize;
+    let mut updated_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut error_count = 0usize;
+
+    for md_path in &md_files {
+        let content = match fs::read_to_string(md_path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Error: Could not read {}: {err}", md_path.display());
+                error_count += 1;
+                continue;
+            }
+        };
+
+        let matched_source =
+            find_matching_source_document(md_path, Some(input_dir), settings.source_dir.as_deref());
+
+        if settings.verbose
+            && let Some(ref src) = matched_source
+        {
+            println!(
+                "Info: Matched source document for {} -> {}",
+                md_path.display(),
+                src.display()
+            );
+        }
+
+        match update_markdown_frontmatter(
+            &content,
+            md_path,
+            matched_source.as_deref(),
+            mode,
+            &settings.frontmatter,
+        ) {
+            FrontmatterUpdateOutcome::Added(new_content) => {
+                if settings.dry_run {
+                    println!(
+                        "[DRY-RUN] Would add missing frontmatter to {}",
+                        md_path.display()
+                    );
+                    added_count += 1;
+                } else if let Err(err) = fs::write(md_path, new_content) {
+                    eprintln!("Error: Could not write {}: {err}", md_path.display());
+                    error_count += 1;
+                } else {
+                    println!("Added frontmatter: {}", md_path.display());
+                    added_count += 1;
+                }
+            }
+            FrontmatterUpdateOutcome::Updated {
+                content: new_content,
+                updated_fields,
+            } => {
+                if settings.dry_run {
+                    println!(
+                        "[DRY-RUN] Would update frontmatter in {} (fields: {})",
+                        md_path.display(),
+                        updated_fields.join(", ")
+                    );
+                    updated_count += 1;
+                } else if let Err(err) = fs::write(md_path, new_content) {
+                    eprintln!("Error: Could not write {}: {err}", md_path.display());
+                    error_count += 1;
+                } else {
+                    println!(
+                        "Updated frontmatter: {} (fields: {})",
+                        md_path.display(),
+                        updated_fields.join(", ")
+                    );
+                    updated_count += 1;
+                }
+            }
+            FrontmatterUpdateOutcome::Unchanged => {
+                unchanged_count += 1;
+                if settings.verbose {
+                    println!("Unchanged: {}", md_path.display());
+                }
+            }
+        }
+    }
+
+    println!(
+        "\nSummary: {} frontmatter added, {} updated, {} unchanged, {} error(s).",
+        added_count, updated_count, unchanged_count, error_count
+    );
+
+    Ok(error_count == 0)
+}
+
 fn run() -> Result<bool> {
     let cli = Cli::parse();
     let app_config = AppConfig::load(cli.config.as_deref(), cli.no_config)?;
@@ -873,6 +1170,23 @@ fn run() -> Result<bool> {
 
     if !input.exists() {
         bail!("Input path does not exist: {}", input.display());
+    }
+
+    if let Some(update_mode) = settings.update_frontmatter {
+        if let Some(ref src_dir) = settings.source_dir
+            && !src_dir.is_dir()
+        {
+            bail!(
+                "Source directory specified via --source-dir does not exist or is not a directory: {}",
+                src_dir.display()
+            );
+        }
+        return if input.is_dir() {
+            update_frontmatter_directory(&settings, input, update_mode)
+        } else {
+            update_frontmatter_single_file(&settings, input, update_mode)?;
+            Ok(true)
+        };
     }
 
     if input.is_dir() {
@@ -1000,6 +1314,8 @@ mod tests {
             no_config: true,
             no_frontmatter: false,
             preserve_frontmatter: false,
+            update_frontmatter: None,
+            source_dir: None,
             note_type: None,
             notebook: None,
             status: None,
@@ -1231,6 +1547,94 @@ dpi = 120
         assert_eq!(ollama_cfg.model, "llama3.2:3b");
         assert_eq!(ollama_cfg.url, "http://localhost:11434");
         assert_eq!(ollama_cfg.timeout_secs, 45);
+
+        // --update-frontmatter parsing & flag conflicts
+        let cli_upd = Cli::try_parse_from([
+            "documents_to_md",
+            "data/md",
+            "--update-frontmatter",
+            "fill-empty",
+            "--source-dir",
+            "data",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_upd.update_frontmatter,
+            Some(UpdateFrontmatterMode::FillEmpty)
+        );
+        assert_eq!(cli_upd.source_dir, Some(PathBuf::from("data")));
+
+        for conflicting in [
+            "--no-frontmatter",
+            "--preserve-frontmatter",
+            "--skip-existing",
+            "--stdout",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "documents_to_md",
+                    "data",
+                    "--update-frontmatter",
+                    "missing",
+                    conflicting,
+                ])
+                .is_err(),
+                "Expected conflict with {conflicting}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_frontmatter_directory_matches_best_source_in_source_dir() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "documents_to_md_upd_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let src_dir = temp_dir.join("originals/sub");
+        let md_dir = temp_dir.join("notes/sub");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&md_dir)?;
+
+        // Two formats exist in source_dir: epub has higher priority than pdf
+        File::create(src_dir.join("Guide.pdf"))?;
+        File::create(src_dir.join("Guide.epub"))?;
+
+        let md_file = md_dir.join("Guide.md");
+        fs::write(
+            &md_file,
+            "# Guide\n\nThis comprehensive architecture guide explains local search pipelines in Rust.\n",
+        )?;
+
+        let cli = Cli::try_parse_from([
+            "documents_to_md",
+            md_dir.parent().unwrap().to_str().unwrap(),
+            "-r",
+            "--no-config",
+            "--update-frontmatter",
+            "missing",
+            "--source-dir",
+            src_dir.parent().unwrap().to_str().unwrap(),
+        ])?;
+        let settings = cli.resolve_settings(&AppConfig::default())?;
+        let ok = update_frontmatter_directory(
+            &settings,
+            md_dir.parent().unwrap(),
+            UpdateFrontmatterMode::Missing,
+        )?;
+        assert!(ok);
+
+        let updated = fs::read_to_string(&md_file)?;
+        assert!(updated.starts_with("---\ntype: Reference\n"));
+        assert!(updated.contains("title: \"Guide\"\n"));
+        assert!(updated.contains("notebook: \"sub\"\n"));
+        assert!(updated.contains("source: \"../../originals/sub/Guide.epub\"\n"));
+        assert!(updated.contains(
+            "description: \"This comprehensive architecture guide explains local search pipelines in Rust.\"\n"
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }

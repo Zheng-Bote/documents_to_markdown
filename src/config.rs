@@ -40,6 +40,7 @@ pub struct AppConfig {
     pub max_tags: Option<usize>,
     pub source_format: Option<SourceFormat>,
     pub vault_root: Option<PathBuf>,
+    pub source_dir: Option<PathBuf>,
     pub frontmatter_template: Option<PathBuf>,
 
     // OCR options
@@ -100,6 +101,9 @@ impl AppConfig {
         }
         if overlay.vault_root.is_some() {
             self.vault_root = overlay.vault_root;
+        }
+        if overlay.source_dir.is_some() {
+            self.source_dir = overlay.source_dir;
         }
         if overlay.frontmatter_template.is_some() {
             self.frontmatter_template = overlay.frontmatter_template;
@@ -346,6 +350,12 @@ fn apply_config_entry(
             let s = parse_toml_string(raw_val).with_context(ctx)?;
             if !s.trim().is_empty() {
                 cfg.vault_root = Some(resolve_config_path(&s, base_dir));
+            }
+        }
+        "source_dir" | "frontmatter.source_dir" => {
+            let s = parse_toml_string(raw_val).with_context(ctx)?;
+            if !s.trim().is_empty() {
+                cfg.source_dir = Some(resolve_config_path(&s, base_dir));
             }
         }
         "frontmatter_template" | "frontmatter.template" | "frontmatter.frontmatter_template" => {
