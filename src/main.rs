@@ -14,7 +14,7 @@ use anydoc::Format;
 use clap::Parser;
 use walkdir::WalkDir;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, EnvOverrides};
 use crate::frontmatter::{
     DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, FrontmatterTemplate,
     FrontmatterUpdateOutcome, SourceFormat, UpdateFrontmatterMode, apply_frontmatter_with_status,
@@ -85,8 +85,8 @@ EXAMPLES:
     disable_version_flag = true
 )]
 struct Cli {
-    /// Input file or source directory (optional when using `--hw-info`)
-    #[arg(value_name = "INPUT", required_unless_present = "hw_info")]
+    /// Input file or source directory (optional when using `--hw-info` or `DOCUMENTS_TO_MD_INPUT`)
+    #[arg(value_name = "INPUT")]
     input: Option<PathBuf>,
 
     /// Optional target file (for single file) or target directory (for directory conversion).
@@ -221,9 +221,11 @@ struct Cli {
 }
 
 /// Effective runtime settings resolved from built-in defaults, TOML config files,
-/// environment variables, and explicit CLI arguments (`CLI > env > local > user > defaults`).
+/// environment variables (`DOCUMENTS_TO_MD_*`), and explicit CLI arguments
+/// (`CLI > ENV > local config > user config > defaults`).
 #[derive(Debug, Clone)]
 struct EffectiveSettings {
+    input: Option<PathBuf>,
     output: Option<PathBuf>,
     recursive: bool,
     stdout: bool,
@@ -233,6 +235,7 @@ struct EffectiveSettings {
     ocr_dpi: Option<f32>,
     ocr_offline: bool,
     hw_profile: HardwareProfilePreset,
+    hw_info: bool,
     verbose: bool,
     update_frontmatter: Option<UpdateFrontmatterMode>,
     source_dir: Option<PathBuf>,
@@ -241,38 +244,87 @@ struct EffectiveSettings {
 }
 
 impl Cli {
-    fn resolve_settings(&self, cfg: &AppConfig) -> Result<EffectiveSettings> {
-        let env_template = std::env::var_os("DOCUMENTS_TO_MD_TEMPLATE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+    /// Resolves `(explicit_config_path, no_config)` with `CLI > ENV` precedence before loading TOML files.
+    fn resolve_config_loading(&self, env: &EnvOverrides) -> (Option<PathBuf>, bool) {
+        if self.no_config {
+            (None, true)
+        } else if self.config.is_some() {
+            (self.config.clone(), false)
+        } else if env.no_config == Some(true) {
+            (None, true)
+        } else {
+            (env.config.clone(), false)
+        }
+    }
 
+    fn resolve_settings(
+        &self,
+        env: &EnvOverrides,
+        cfg: &AppConfig,
+    ) -> Result<EffectiveSettings> {
+        let input = self.input.clone().or_else(|| env.input.clone());
+
+        // Output vs. stdout (CLI > ENV)
+        let (output, stdout) = if self.stdout {
+            (None, true)
+        } else if self.output.is_some() {
+            (self.output.clone(), false)
+        } else if env.stdout == Some(true) {
+            (None, true)
+        } else {
+            (env.output.clone(), false)
+        };
+
+        // Frontmatter enabled (CLI > ENV > config > default true)
         let frontmatter_enabled = if self.no_frontmatter {
             false
+        } else if let Some(no_fm) = env.no_frontmatter {
+            !no_fm
         } else {
             cfg.frontmatter_enabled.unwrap_or(true)
         };
 
-        // Explicit CLI --skip-existing / --preserve-frontmatter overrides any opposite config value
+        // Skip-existing vs. preserve-frontmatter (CLI > ENV > config)
         let (skip_existing, preserve_frontmatter) = if self.skip_existing {
             (true, false)
         } else if self.preserve_frontmatter {
             (false, true)
+        } else if env.skip_existing == Some(true) {
+            (true, false)
+        } else if env.preserve_frontmatter == Some(true) {
+            (false, true)
         } else {
             (
-                cfg.skip_existing.unwrap_or(false),
-                cfg.preserve_frontmatter.unwrap_or(false),
+                env.skip_existing.or(cfg.skip_existing).unwrap_or(false),
+                env.preserve_frontmatter
+                    .or(cfg.preserve_frontmatter)
+                    .unwrap_or(false),
             )
         };
 
-        // Precedence for template: CLI > DOCUMENTS_TO_MD_TEMPLATE > config file
+        // Update-frontmatter mode (CLI > ENV; CLI normal-conversion flags suppress ENV update mode)
+        let cli_forces_conversion_mode =
+            self.no_frontmatter || self.preserve_frontmatter || self.skip_existing || self.stdout;
+        let update_frontmatter = if self.update_frontmatter.is_some() {
+            self.update_frontmatter
+        } else if cli_forces_conversion_mode {
+            None
+        } else {
+            env.update_frontmatter
+        };
+
+        // Precedence for template: CLI > ENV (DOCUMENTS_TO_MD_FRONTMATTER_TEMPLATE / DOCUMENTS_TO_MD_TEMPLATE) > config
         let template_path = self
             .frontmatter_template
             .clone()
-            .or(env_template)
+            .or_else(|| env.frontmatter_template.clone())
             .or_else(|| cfg.frontmatter_template.clone());
 
         let template = if let Some(path) = template_path {
-            if self.frontmatter_template.is_some() || frontmatter_enabled {
+            if self.frontmatter_template.is_some()
+                || frontmatter_enabled
+                || update_frontmatter.is_some()
+            {
                 Some(FrontmatterTemplate::from_file(&path)?)
             } else {
                 None
@@ -283,28 +335,39 @@ impl Cli {
 
         let extra_tags = if !self.tags.is_empty() {
             self.tags.clone()
+        } else if let Some(ref env_tags) = env.tags {
+            env_tags.clone()
         } else {
             cfg.tags.clone().unwrap_or_default()
         };
 
-        let note_type_val = self.note_type.clone().or_else(|| cfg.note_type.clone());
-        let status_val = self.status.clone().or_else(|| cfg.status.clone());
+        let note_type_val = self
+            .note_type
+            .clone()
+            .or_else(|| env.note_type.clone())
+            .or_else(|| cfg.note_type.clone());
+        let status_val = self
+            .status
+            .clone()
+            .or_else(|| env.status.clone())
+            .or_else(|| cfg.status.clone());
 
-        // Opt-in local Ollama enrichment: CLI --ollama-model > config ollama_model
+        // Opt-in local Ollama enrichment: CLI > ENV > config
         let ollama_model = self
             .ollama_model
             .clone()
+            .or_else(|| env.ollama_model.clone())
             .or_else(|| cfg.ollama_model.clone())
             .filter(|m| !m.trim().is_empty());
-        let env_ollama_host = std::env::var("OLLAMA_HOST")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
         let ollama_url = self
             .ollama_url
             .clone()
-            .or(env_ollama_host)
+            .or_else(|| env.ollama_url.clone())
             .or_else(|| cfg.ollama_url.clone());
-        let ollama_timeout = self.ollama_timeout.or(cfg.ollama_timeout);
+        let ollama_timeout = self
+            .ollama_timeout
+            .or(env.ollama_timeout)
+            .or(cfg.ollama_timeout);
         let ollama = ollama_model
             .map(|model| OllamaConfig::new(model, ollama_url.as_deref(), ollama_timeout));
 
@@ -315,37 +378,61 @@ impl Cli {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_NOTE_TYPE.to_string()),
             note_type_explicit: note_type_val.is_some(),
-            notebook: self.notebook.clone().or_else(|| cfg.notebook.clone()),
+            notebook: self
+                .notebook
+                .clone()
+                .or_else(|| env.notebook.clone())
+                .or_else(|| cfg.notebook.clone()),
             status: status_val.clone().unwrap_or_default(),
             status_explicit: status_val.is_some(),
-            description: self.description.clone().or_else(|| cfg.description.clone()),
+            description: self
+                .description
+                .clone()
+                .or_else(|| env.description.clone())
+                .or_else(|| cfg.description.clone()),
             extra_tags,
-            max_tags: self.max_tags.or(cfg.max_tags).unwrap_or(DEFAULT_MAX_TAGS),
+            max_tags: self
+                .max_tags
+                .or(env.max_tags)
+                .or(cfg.max_tags)
+                .unwrap_or(DEFAULT_MAX_TAGS),
             source_format: self
                 .source_format
+                .or(env.source_format)
                 .or(cfg.source_format)
                 .unwrap_or(SourceFormat::Relative),
-            vault_root: self.vault_root.clone().or_else(|| cfg.vault_root.clone()),
+            vault_root: self
+                .vault_root
+                .clone()
+                .or_else(|| env.vault_root.clone())
+                .or_else(|| cfg.vault_root.clone()),
             template,
             ollama,
         };
 
         Ok(EffectiveSettings {
-            output: self.output.clone(),
-            recursive: self.recursive || cfg.recursive.unwrap_or(false),
-            stdout: self.stdout,
+            input,
+            output,
+            recursive: self.recursive || env.recursive.or(cfg.recursive).unwrap_or(false),
+            stdout,
             skip_existing,
-            dry_run: self.dry_run,
-            ocr: self.ocr.or(cfg.ocr).unwrap_or(CliOcrMode::Auto),
-            ocr_dpi: self.ocr_dpi.or(cfg.ocr_dpi),
-            ocr_offline: self.ocr_offline || cfg.ocr_offline.unwrap_or(false),
+            dry_run: self.dry_run || env.dry_run.unwrap_or(false),
+            ocr: self.ocr.or(env.ocr).or(cfg.ocr).unwrap_or(CliOcrMode::Auto),
+            ocr_dpi: self.ocr_dpi.or(env.ocr_dpi).or(cfg.ocr_dpi),
+            ocr_offline: self.ocr_offline || env.ocr_offline.or(cfg.ocr_offline).unwrap_or(false),
             hw_profile: self
                 .hw_profile
+                .or(env.hw_profile)
                 .or(cfg.hw_profile)
                 .unwrap_or(HardwareProfilePreset::Auto),
-            verbose: self.verbose || cfg.verbose.unwrap_or(false),
-            update_frontmatter: self.update_frontmatter,
-            source_dir: self.source_dir.clone().or_else(|| cfg.source_dir.clone()),
+            hw_info: self.hw_info || env.hw_info.unwrap_or(false),
+            verbose: self.verbose || env.verbose.or(cfg.verbose).unwrap_or(false),
+            update_frontmatter,
+            source_dir: self
+                .source_dir
+                .clone()
+                .or_else(|| env.source_dir.clone())
+                .or_else(|| cfg.source_dir.clone()),
             frontmatter,
             loaded_config_paths: cfg.loaded_paths.clone(),
         })
@@ -1134,8 +1221,10 @@ fn update_frontmatter_directory(
 
 fn run() -> Result<bool> {
     let cli = Cli::parse();
-    let app_config = AppConfig::load(cli.config.as_deref(), cli.no_config)?;
-    let settings = cli.resolve_settings(&app_config)?;
+    let env_overrides = EnvOverrides::from_process_env()?;
+    let (explicit_cfg, no_config) = cli.resolve_config_loading(&env_overrides);
+    let app_config = AppConfig::load(explicit_cfg.as_deref(), no_config)?;
+    let settings = cli.resolve_settings(&env_overrides, &app_config)?;
     let plan = HardwareOptimizationPlan::from_preset(settings.hw_profile);
 
     // Configure global Rayon thread pool according to hardware plan
@@ -1143,7 +1232,7 @@ fn run() -> Result<bool> {
         .num_threads(plan.rayon_threads)
         .build_global();
 
-    if cli.hw_info {
+    if settings.hw_info {
         println!("=== Hardware & SIMD Optimization Profile ===");
         println!("{}", plan.format_summary());
         println!("===========================================");
@@ -1164,8 +1253,8 @@ fn run() -> Result<bool> {
         println!("===========================================");
     }
 
-    let Some(input) = &cli.input else {
-        bail!("No input path provided. Use --help for usage.");
+    let Some(ref input) = settings.input else {
+        bail!("No input path provided (pass <INPUT> or set DOCUMENTS_TO_MD_INPUT). Use --help for usage.");
     };
 
     if !input.exists() {
@@ -1332,7 +1421,7 @@ mod tests {
             help: None,
             version: None,
         };
-        let settings = cli.resolve_settings(&AppConfig::default())?;
+        let settings = cli.resolve_settings(&EnvOverrides::default(), &AppConfig::default())?;
         let plan = HardwareOptimizationPlan::from_preset(settings.hw_profile);
 
         let success = convert_directory(&settings, &temp_dir, &plan)?;
@@ -1487,9 +1576,9 @@ dpi = 120
             "precedence.toml",
         )?;
 
-        // Without CLI overrides, config values apply
+        // Without CLI/ENV overrides, config values apply
         let cli_defaults = Cli::try_parse_from(["documents_to_md", "data"]).unwrap();
-        let eff_from_cfg = cli_defaults.resolve_settings(&cfg)?;
+        let eff_from_cfg = cli_defaults.resolve_settings(&EnvOverrides::default(), &cfg)?;
         assert!(eff_from_cfg.recursive);
         assert!(eff_from_cfg.frontmatter.preserve_existing);
         assert!(!eff_from_cfg.skip_existing);
@@ -1500,7 +1589,27 @@ dpi = 120
         assert_eq!(eff_from_cfg.ocr, CliOcrMode::Off);
         assert_eq!(eff_from_cfg.ocr_dpi, Some(120.0));
 
-        // Explicit CLI flags override config values (including --skip-existing beating config preserve_frontmatter)
+        // ENV overrides config values, and CLI overrides both ENV and config
+        let env = EnvOverrides::from_lookup(|k| match k {
+            "DOCUMENTS_TO_MD_TYPE" => Some("Service".to_string()),
+            "DOCUMENTS_TO_MD_SOURCE_FORMAT" => Some("absolute".to_string()),
+            "DOCUMENTS_TO_MD_MAX_TAGS" => Some("4".to_string()),
+            "DOCUMENTS_TO_MD_TAGS" => Some("from-env".to_string()),
+            "DOCUMENTS_TO_MD_OCR" => Some("auto".to_string()),
+            "DOCUMENTS_TO_MD_INPUT" => Some("env_input".to_string()),
+            _ => None,
+        })?;
+        let cli_no_args = Cli::try_parse_from(["documents_to_md"]).unwrap();
+        let eff_from_env = cli_no_args.resolve_settings(&env, &cfg)?;
+        assert_eq!(eff_from_env.input, Some(PathBuf::from("env_input")));
+        assert_eq!(eff_from_env.frontmatter.note_type, "Service");
+        assert_eq!(eff_from_env.frontmatter.source_format, SourceFormat::Absolute);
+        assert_eq!(eff_from_env.frontmatter.max_tags, 4);
+        assert_eq!(eff_from_env.frontmatter.extra_tags, vec!["from-env"]);
+        assert_eq!(eff_from_env.ocr, CliOcrMode::Auto);
+        assert_eq!(eff_from_env.ocr_dpi, Some(120.0)); // untouched config fallback
+
+        // Explicit CLI flags override both ENV and config values (including --skip-existing beating config preserve_frontmatter)
         let cli_override = Cli::try_parse_from([
             "documents_to_md",
             "data",
@@ -1519,7 +1628,8 @@ dpi = 120
             "200",
         ])
         .unwrap();
-        let eff_override = cli_override.resolve_settings(&cfg)?;
+        let eff_override = cli_override.resolve_settings(&env, &cfg)?;
+        assert_eq!(eff_override.input, Some(PathBuf::from("data")));
         assert!(eff_override.skip_existing);
         assert!(!eff_override.frontmatter.preserve_existing);
         assert_eq!(eff_override.frontmatter.note_type, "ADR");
@@ -1542,7 +1652,7 @@ dpi = 120
             "45",
         ])
         .unwrap();
-        let eff_ollama = cli_ollama.resolve_settings(&cfg)?;
+        let eff_ollama = cli_ollama.resolve_settings(&EnvOverrides::default(), &cfg)?;
         let ollama_cfg = eff_ollama.frontmatter.ollama.expect("ollama enabled");
         assert_eq!(ollama_cfg.model, "llama3.2:3b");
         assert_eq!(ollama_cfg.url, "http://localhost:11434");
@@ -1617,7 +1727,7 @@ dpi = 120
             "--source-dir",
             src_dir.parent().unwrap().to_str().unwrap(),
         ])?;
-        let settings = cli.resolve_settings(&AppConfig::default())?;
+        let settings = cli.resolve_settings(&EnvOverrides::default(), &AppConfig::default())?;
         let ok = update_frontmatter_directory(
             &settings,
             md_dir.parent().unwrap(),
