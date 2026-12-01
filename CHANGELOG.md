@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Populates `source` with the relative path from the generated `.md` file to the actually converted source file.
   - Automatically derives `title`, `notebook` (target folder), `creation date` (`YYYY-MM-DD HH:MM`), and Templater `modification date`.
   - Extracts `description` and up to 5 content `tags` offline from embedded document metadata (PDF `/Info`, OOXML `docProps/core.xml`, ODF `meta.xml`, EPUB `.opf`) and pure-Rust Markdown heuristics.
+  - Enhanced offline tag extraction to detect high-signal multi-word bigram tags from titles and headings (e.g. `search-engine`, `local-ai`, `embedding-model`, `vector-database`, `mcp-server`) with count-level plural merging and overlap/unigram redundancy suppression (#2).
   - Added `--preserve-frontmatter` to retain existing YAML frontmatter verbatim when refreshing converted Markdown bodies.
   - Added optional CLI overrides: `--type`, `--notebook`, `--status`, `--description`, `--tag`, and `--max-tags`.
 - Added Spec Kit issue template in `.github/ISSUE_TEMPLATE/feature_spec.md`.

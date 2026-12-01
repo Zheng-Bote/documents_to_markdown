@@ -1440,14 +1440,16 @@ pub fn extract_tags(
         return result;
     }
 
-    // 3. Weighted keyword extraction from Title + Headings + Body
+    // 3. Weighted keyword & bigram extraction from Title + Headings + Body
     let mut title_hits: HashMap<String, usize> = HashMap::new();
     let mut heading_hits: HashMap<String, usize> = HashMap::new();
     let mut body_hits: HashMap<String, usize> = HashMap::new();
 
-    for tok in tokenize_keywords(title) {
-        *title_hits.entry(tok).or_insert(0) += 1;
-    }
+    let mut title_bigrams: HashMap<String, usize> = HashMap::new();
+    let mut heading_bigrams: HashMap<String, usize> = HashMap::new();
+    let mut body_bigrams: HashMap<String, usize> = HashMap::new();
+
+    record_tokens_and_bigrams(title, &mut title_hits, &mut title_bigrams);
 
     let mut in_code_block = false;
     let mut in_toc_section = false;
@@ -1474,9 +1476,7 @@ pub fn extract_tags(
             }
             if !in_toc_section {
                 let cleaned = clean_markdown_inline(heading_text);
-                for tok in tokenize_keywords(&cleaned) {
-                    *heading_hits.entry(tok).or_insert(0) += 1;
-                }
+                record_tokens_and_bigrams(&cleaned, &mut heading_hits, &mut heading_bigrams);
             }
             continue;
         }
@@ -1501,18 +1501,22 @@ pub fn extract_tags(
         if is_boilerplate_text(&cleaned) {
             continue;
         }
-        for tok in tokenize_keywords(&cleaned) {
-            *body_hits.entry(tok).or_insert(0) += 1;
-        }
+        record_tokens_and_bigrams(&cleaned, &mut body_hits, &mut body_bigrams);
     }
 
-    // Collect all candidate tokens and score them
+    // Merge simple singular/plural counts BEFORE logarithmic scoring so pluralizable words
+    // (e.g. "model" + "models") are not artificially inflated over non-pluralized terms
+    // (e.g. "ollama") or multi-word bigrams.
+    merge_simple_plural_counts(&mut title_hits, &mut heading_hits, &mut body_hits);
+    merge_simple_plural_counts(&mut title_bigrams, &mut heading_bigrams, &mut body_bigrams);
+
+    // Score unigrams
     let mut all_tokens: HashSet<String> = HashSet::new();
     all_tokens.extend(title_hits.keys().cloned());
     all_tokens.extend(heading_hits.keys().cloned());
     all_tokens.extend(body_hits.keys().cloned());
 
-    let mut raw_scores: HashMap<String, f64> = HashMap::with_capacity(all_tokens.len());
+    let mut unigram_scores: HashMap<String, f64> = HashMap::with_capacity(all_tokens.len());
     for tok in all_tokens {
         let t_cnt = *title_hits.get(&tok).unwrap_or(&0);
         let h_cnt = *heading_hits.get(&tok).unwrap_or(&0);
@@ -1536,60 +1540,184 @@ pub fn extract_tags(
         if tok.chars().count() >= 5 {
             score *= 1.05;
         }
-        raw_scores.insert(tok, score);
+        unigram_scores.insert(tok, score);
     }
 
-    // Merge simple English/German plural pairs (e.g. "model" + "models") so we don't
-    // spend two tag slots on the same concept.
-    let merged_scores = merge_simple_plurals(raw_scores);
+    // Score high-signal bigrams originating from title and headings
+    let mut candidate_bigrams: HashSet<String> = HashSet::new();
+    candidate_bigrams.extend(title_bigrams.keys().cloned());
+    candidate_bigrams.extend(heading_bigrams.keys().cloned());
 
-    let mut ranked: Vec<(String, f64)> = merged_scores.into_iter().collect();
-    ranked.sort_by(|(a_tok, a_score), (b_tok, b_score)| {
+    let mut bigram_scores: HashMap<String, f64> = HashMap::new();
+    for bg in candidate_bigrams {
+        let t_cnt = *title_bigrams.get(&bg).unwrap_or(&0);
+        let h_cnt = *heading_bigrams.get(&bg).unwrap_or(&0);
+        let b_cnt = *body_bigrams.get(&bg).unwrap_or(&0);
+
+        // Require recurrence evidence to avoid incidental one-off heading pairs:
+        // - In title + confirmed in headings or body, OR
+        // - Appears in >= 2 headings, OR
+        // - Appears in >= 1 heading AND >= 2 times in body prose (3+ total mentions).
+        let eligible = (t_cnt > 0 && (h_cnt > 0 || b_cnt > 0))
+            || h_cnt >= 2
+            || (h_cnt >= 1 && b_cnt >= 2);
+        if !eligible {
+            continue;
+        }
+
+        let mut score = 0.0;
+        if t_cnt > 0 {
+            score += 14.0;
+        }
+        if h_cnt > 0 {
+            score += 6.8 * (1.0 + (h_cnt as f64).ln());
+        }
+        if b_cnt > 0 {
+            score += 2.6 * (b_cnt as f64).ln_1p();
+        }
+        if (t_cnt > 0 || h_cnt > 0) && b_cnt > 0 {
+            score *= 1.35;
+        }
+        bigram_scores.insert(bg, score);
+    }
+
+    // Combine bigrams and unigrams into a single ranked list
+    let mut ranked: Vec<(String, f64, bool)> =
+        Vec::with_capacity(unigram_scores.len() + bigram_scores.len());
+    for (tok, score) in bigram_scores {
+        ranked.push((tok, score, true));
+    }
+    for (tok, score) in unigram_scores {
+        ranked.push((tok, score, false));
+    }
+
+    ranked.sort_by(|(a_tok, a_score, _), (b_tok, b_score, _)| {
         b_score
             .partial_cmp(a_score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a_tok.cmp(b_tok))
     });
 
-    for (tok, _score) in ranked {
+    // Greedily pick top tags while suppressing redundant overlapping bigrams and
+    // constituent unigrams already represented by a selected bigram.
+    let mut covered_by_bigram: HashSet<String> = HashSet::new();
+    let mut selected_unigrams: HashSet<String> = HashSet::new();
+
+    // Seed coverage sets from any explicit/metadata tags already added
+    for existing in &result {
+        if let Some((w1, w2)) = existing.split_once('-') {
+            insert_word_forms(&mut covered_by_bigram, w1);
+            insert_word_forms(&mut covered_by_bigram, w2);
+        } else {
+            insert_word_forms(&mut selected_unigrams, existing);
+        }
+    }
+
+    for (tok, _score, is_bigram) in ranked {
         if result.len() >= max_tags {
             break;
         }
-        if seen.insert(tok.clone()) {
-            result.push(tok);
+        if seen.contains(&tok) {
+            continue;
+        }
+
+        if is_bigram {
+            let Some((w1, w2)) = tok.split_once('-') else {
+                continue;
+            };
+            // Avoid overlapping bigrams (e.g. "local-ai" + "ai-search") and
+            // avoid picking a bigram if one of its words was already picked as a unigram.
+            if covered_by_bigram.contains(w1)
+                || covered_by_bigram.contains(w2)
+                || selected_unigrams.contains(w1)
+                || selected_unigrams.contains(w2)
+            {
+                continue;
+            }
+            if seen.insert(tok.clone()) {
+                insert_word_forms(&mut covered_by_bigram, w1);
+                insert_word_forms(&mut covered_by_bigram, w2);
+                result.push(tok);
+            }
+        } else {
+            // Skip unigram if already covered by a higher-ranked selected bigram
+            if covered_by_bigram.contains(&tok) {
+                continue;
+            }
+            if seen.insert(tok.clone()) {
+                insert_word_forms(&mut selected_unigrams, &tok);
+                result.push(tok);
+            }
         }
     }
 
     result
 }
 
-fn merge_simple_plurals(scores: HashMap<String, f64>) -> HashMap<String, f64> {
-    let mut keys: Vec<String> = scores.keys().cloned().collect();
-    keys.sort();
+/// Merges simple English/German `-s` plural pairs directly at the count level
+/// (preserving the singular form when both exist) so pluralizable terms are scored fairly.
+fn merge_simple_plural_counts(
+    title_hits: &mut HashMap<String, usize>,
+    heading_hits: &mut HashMap<String, usize>,
+    body_hits: &mut HashMap<String, usize>,
+) {
+    let mut all_keys: HashSet<String> = HashSet::new();
+    all_keys.extend(title_hits.keys().cloned());
+    all_keys.extend(heading_hits.keys().cloned());
+    all_keys.extend(body_hits.keys().cloned());
 
-    let mut merged = scores;
-    for key in keys {
+    let mut sorted_keys: Vec<String> = all_keys.iter().cloned().collect();
+    sorted_keys.sort();
+
+    for key in sorted_keys {
         if key.len() < 5 || !key.ends_with('s') || key.ends_with("ss") {
             continue;
         }
         let singular = &key[..key.len() - 1];
-        if let (Some(&plural_score), Some(&sing_score)) = (merged.get(&key), merged.get(singular)) {
-            let combined = plural_score + sing_score * 0.85;
-            if sing_score >= plural_score * 0.6 {
-                merged.insert(singular.to_string(), combined);
-                merged.remove(&key);
-            } else {
-                merged.insert(key.clone(), combined);
-                merged.remove(singular);
+        if !all_keys.contains(singular) {
+            continue;
+        }
+
+        let sing_total = title_hits.get(singular).copied().unwrap_or(0) * 4
+            + heading_hits.get(singular).copied().unwrap_or(0) * 2
+            + body_hits.get(singular).copied().unwrap_or(0);
+        let plur_total = title_hits.get(&key).copied().unwrap_or(0) * 4
+            + heading_hits.get(&key).copied().unwrap_or(0) * 2
+            + body_hits.get(&key).copied().unwrap_or(0);
+
+        let singular_owned = singular.to_string();
+        let (target, source) = if sing_total >= plur_total / 2 {
+            (singular_owned, key)
+        } else {
+            (key, singular_owned)
+        };
+
+        for map in [&mut *title_hits, &mut *heading_hits, &mut *body_hits] {
+            if let Some(cnt) = map.remove(&source) {
+                *map.entry(target.clone()).or_insert(0) += cnt;
             }
         }
     }
-    merged
 }
 
-fn tokenize_keywords(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    // Split on whitespace first so we can skip URLs and email addresses cleanly
+fn insert_word_forms(set: &mut HashSet<String>, word: &str) {
+    set.insert(word.to_string());
+    if word.len() >= 5 && word.ends_with('s') && !word.ends_with("ss") {
+        set.insert(word[..word.len() - 1].to_string());
+    } else if word.len() >= 4 && !word.ends_with('s') {
+        set.insert(format!("{word}s"));
+    }
+}
+
+/// Tokenizes `text` while preserving boundary breaks on stopwords and punctuation so
+/// bigrams are only formed from genuinely adjacent domain words.
+fn record_tokens_and_bigrams(
+    text: &str,
+    unigram_counts: &mut HashMap<String, usize>,
+    bigram_counts: &mut HashMap<String, usize>,
+) {
+    let mut prev_token: Option<String> = None;
+
     for raw_word in text.split_whitespace() {
         let lower_raw = raw_word.to_ascii_lowercase();
         if lower_raw.starts_with("http://")
@@ -1597,30 +1725,57 @@ fn tokenize_keywords(text: &str) -> Vec<String> {
             || lower_raw.starts_with("www.")
             || lower_raw.contains('@')
         {
+            prev_token = None;
             continue;
         }
 
-        // Split compound separators (e.g. slashes, underscores, punctuation) into word pieces
         let mut buf = String::new();
         for ch in raw_word.chars() {
             if ch.is_alphanumeric() {
                 for lc in ch.to_lowercase() {
                     buf.push(lc);
                 }
-            } else if !buf.is_empty() {
-                if let Some(tok) = filter_keyword_token(&buf) {
-                    tokens.push(tok);
+            } else {
+                if !buf.is_empty() {
+                    emit_token_and_bigram(&buf, &mut prev_token, unigram_counts, bigram_counts);
+                    buf.clear();
                 }
-                buf.clear();
+                // Hard punctuation breaks bigram adjacency; hyphens/underscores inside titles
+                // (e.g. `Local_AI_Search_Engine` or `prompt-engineering`) preserve adjacency.
+                if !matches!(ch, '-' | '_' | '–' | '—' | '\'' | '’') {
+                    prev_token = None;
+                }
             }
         }
-        if !buf.is_empty()
-            && let Some(tok) = filter_keyword_token(&buf)
-        {
-            tokens.push(tok);
+
+        if !buf.is_empty() {
+            emit_token_and_bigram(&buf, &mut prev_token, unigram_counts, bigram_counts);
         }
     }
-    tokens
+}
+
+fn emit_token_and_bigram(
+    raw_piece: &str,
+    prev_token: &mut Option<String>,
+    unigram_counts: &mut HashMap<String, usize>,
+    bigram_counts: &mut HashMap<String, usize>,
+) {
+    if let Some(tok) = filter_keyword_token(raw_piece) {
+        *unigram_counts.entry(tok.clone()).or_insert(0) += 1;
+
+        if let Some(prev) = prev_token.as_deref()
+            && prev != tok
+            && prev.chars().count() + 1 + tok.chars().count() <= 32
+        {
+            let bigram = format!("{prev}-{tok}");
+            *bigram_counts.entry(bigram).or_insert(0) += 1;
+        }
+
+        *prev_token = Some(tok);
+    } else {
+        // Stopwords, numbers, or filtered tokens break bigram adjacency
+        *prev_token = None;
+    }
 }
 
 fn filter_keyword_token(raw: &str) -> Option<String> {
@@ -2182,5 +2337,73 @@ About this book. You do not need cloud APIs, massive infra- structure, or six- f
             desc,
             "You do not need cloud APIs, massive infrastructure, or six-figure budgets to build a capable, private, production-grade AI assistant."
         );
+    }
+
+    #[test]
+    fn test_bigram_tags_english_and_overlap_suppression() {
+        let md = "\
+# Local AI Search Engine
+
+## Building a Local AI Search Engine
+
+A local AI search engine combines vector search with BM25 ranking.
+
+## Prompt Engineering for Vector Search
+
+Effective prompt engineering improves vector search precision and recall.
+Prompt engineering also helps evaluate search engine relevance.
+Vector search pipelines rely on embeddings and prompt engineering.
+";
+        let tags = extract_tags(md, "Local_AI_Search_Engine", &[], &[], 5);
+        assert_eq!(tags.len(), 5);
+        // Should extract cohesive concept bigrams
+        assert!(
+            tags.contains(&"search-engine".to_string()) || tags.contains(&"local-ai".to_string()),
+            "Expected concept bigrams in {tags:?}"
+        );
+        assert!(
+            tags.contains(&"prompt-engineering".to_string()),
+            "Expected prompt-engineering in {tags:?}"
+        );
+        // Should NOT waste slots on redundant constituent unigrams once bigram is chosen
+        if tags.contains(&"prompt-engineering".to_string()) {
+            assert!(!tags.contains(&"prompt".to_string()));
+            assert!(!tags.contains(&"engineering".to_string()));
+        }
+        // Should NOT select overlapping bigrams sharing the same word ("local-ai" + "ai-search")
+        assert!(
+            !(tags.contains(&"local-ai".to_string()) && tags.contains(&"ai-search".to_string())),
+            "Overlapping bigrams should be suppressed: {tags:?}"
+        );
+    }
+
+    #[test]
+    fn test_bigram_tags_german_headings_and_stopword_boundaries() {
+        let md = "\
+# Lokale KI Architektur
+
+## Lokale KI für sichere Datenverarbeitung
+
+Lokale KI ermöglicht datenschutzfreundliche Analyse ohne Cloud.
+Lokale KI reduziert Latenz bei der Dokumentenverarbeitung.
+
+## Vektor Suche und Wissensgraph
+
+Die Vektor Suche verbindet Embeddings mit einem Wissensgraph.
+Moderne Vektor Suche unterstützt hybride Abfragen für lokale KI.
+";
+        let tags = extract_tags(md, "Lokale_KI_Architektur", &[], &[], 5);
+        assert_eq!(tags.len(), 5);
+        assert!(
+            tags.contains(&"lokale-ki".to_string()),
+            "Expected lokale-ki in {tags:?}"
+        );
+        assert!(
+            tags.contains(&"vektor-suche".to_string()),
+            "Expected vektor-suche in {tags:?}"
+        );
+        // Stopword "für" / "und" must break bigram adjacency
+        assert!(!tags.contains(&"ki-sichere".to_string()));
+        assert!(!tags.contains(&"suche-wissensgraph".to_string()));
     }
 }
