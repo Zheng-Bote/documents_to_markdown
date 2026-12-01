@@ -1,0 +1,1843 @@
+//! YAML frontmatter generation for converted Markdown documents based on the
+//! Obsidian `entity.md` schema, including relative source linking, embedded
+//! document metadata extraction (PDF, OOXML, ODF, EPUB), and pure-Rust
+//! heuristic extraction for `description` and `tags`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use chrono::Local;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+/// Template placeholder for Obsidian Templater `modification date`.
+pub const MODIFICATION_DATE_TEMPLATE: &str =
+    r#"<% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>"#;
+
+/// Default note type for converted source documents.
+pub const DEFAULT_NOTE_TYPE: &str = "Reference";
+
+/// Default maximum number of auto-extracted content tags.
+pub const DEFAULT_MAX_TAGS: usize = 5;
+
+/// Configuration options controlling YAML frontmatter generation.
+#[derive(Debug, Clone)]
+pub struct FrontmatterOptions {
+    pub enabled: bool,
+    pub preserve_existing: bool,
+    pub note_type: String,
+    pub notebook: Option<String>,
+    pub status: String,
+    pub description: Option<String>,
+    pub extra_tags: Vec<String>,
+    pub max_tags: usize,
+}
+
+impl Default for FrontmatterOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preserve_existing: false,
+            note_type: DEFAULT_NOTE_TYPE.to_string(),
+            notebook: None,
+            status: String::new(),
+            description: None,
+            extra_tags: Vec::new(),
+            max_tags: DEFAULT_MAX_TAGS,
+        }
+    }
+}
+
+/// Embedded metadata extracted directly from the original document file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+/// All resolved fields for a generated YAML frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmatterData {
+    pub note_type: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub notebook: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub api: String,
+    pub creation_date: String,
+    pub modification_date: String,
+}
+
+impl FrontmatterData {
+    /// Renders the YAML frontmatter block (`---\n...\n---`) matching the `entity.md` schema.
+    pub fn render_yaml(&self) -> String {
+        let type_val = format_yaml_plain_or_quoted(&self.note_type);
+        let tags_val = if self.tags.is_empty() {
+            "[]".to_string()
+        } else {
+            let rendered: Vec<String> = self
+                .tags
+                .iter()
+                .map(|t| format_yaml_plain_or_quoted(t))
+                .collect();
+            format!("[{}]", rendered.join(", "))
+        };
+
+        format!(
+            "---\n\
+type: {type_val}\n\
+title: {title}\n\
+description: {description}\n\
+status: {status}\n\
+notebook: {notebook}\n\
+tags: {tags_val}\n\
+uses: []\n\
+depends_on: []\n\
+contains: []\n\
+references: []\n\
+adr: []\n\
+relation: []\n\
+source: {source}\n\
+api: {api}\n\
+creation date: {creation_date}\n\
+modification date: {modification_date}\n\
+---",
+            title = format_yaml_double_quoted(&self.title),
+            description = format_yaml_double_quoted(&self.description),
+            status = format_yaml_double_quoted(&self.status),
+            notebook = format_yaml_double_quoted(&self.notebook),
+            source = format_yaml_double_quoted(&self.source),
+            api = format_yaml_double_quoted(&self.api),
+            creation_date = self.creation_date,
+            modification_date = self.modification_date,
+        )
+    }
+}
+
+/// Builds or preserves YAML frontmatter and prepends it to the converted Markdown body.
+/// Returns `(final_markdown, preserved_existing_frontmatter)`.
+pub fn apply_frontmatter_with_status(
+    markdown: String,
+    source_path: &Path,
+    output_path: Option<&Path>,
+    options: &FrontmatterOptions,
+) -> (String, bool) {
+    if options.preserve_existing
+        && let Some(out_path) = output_path
+        && out_path.is_file()
+        && let Ok(existing_content) = std::fs::read_to_string(out_path)
+        && let Some(preserved_yaml) = extract_existing_frontmatter(&existing_content)
+    {
+        return (combine_frontmatter_and_body(&preserved_yaml, &markdown), true);
+    }
+
+    if !options.enabled {
+        return (markdown, false);
+    }
+
+    let data = build_frontmatter_data(&markdown, source_path, output_path, options);
+    let yaml = data.render_yaml();
+    (combine_frontmatter_and_body(&yaml, &markdown), false)
+}
+
+/// Builds YAML frontmatter and prepends it to the converted Markdown body.
+/// If `options.enabled` is `false` (and no existing frontmatter is preserved),
+/// returns `markdown` unchanged.
+#[allow(dead_code)]
+pub fn apply_frontmatter(
+    markdown: String,
+    source_path: &Path,
+    output_path: Option<&Path>,
+    options: &FrontmatterOptions,
+) -> String {
+    apply_frontmatter_with_status(markdown, source_path, output_path, options).0
+}
+
+fn combine_frontmatter_and_body(yaml_block: &str, markdown: &str) -> String {
+    let trimmed_body = markdown.trim_start_matches(['\r', '\n']);
+
+    if trimmed_body.is_empty() {
+        format!("{yaml_block}\n")
+    } else if trimmed_body.ends_with('\n') {
+        format!("{yaml_block}\n\n{trimmed_body}")
+    } else {
+        format!("{yaml_block}\n\n{trimmed_body}\n")
+    }
+}
+
+/// Extracts a leading YAML frontmatter block (`---\n...\n---`) verbatim from an
+/// existing Markdown document. Returns `None` if no valid frontmatter block exists.
+pub fn extract_existing_frontmatter(existing_markdown: &str) -> Option<String> {
+    let content = existing_markdown.strip_prefix('\u{FEFF}').unwrap_or(existing_markdown);
+
+    let mut lines = content.split_inclusive('\n');
+    let first_line = lines.next()?;
+    let first_trimmed = first_line.trim_end_matches(['\r', '\n']).trim_end();
+    if first_trimmed != "---" {
+        return None;
+    }
+
+    let mut collected = String::from(first_line);
+    let mut has_yaml_key = false;
+
+    for line in lines {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            if !has_yaml_key {
+                return None;
+            }
+            collected.push_str(trimmed);
+            return Some(collected);
+        }
+
+        let stripped = trimmed.trim_start();
+        if !stripped.is_empty() && !stripped.starts_with('#') && stripped.contains(':') {
+            has_yaml_key = true;
+        }
+        collected.push_str(line);
+    }
+
+    None
+}
+
+/// Computes all frontmatter fields for a document.
+pub fn build_frontmatter_data(
+    markdown: &str,
+    source_path: &Path,
+    output_path: Option<&Path>,
+    options: &FrontmatterOptions,
+) -> FrontmatterData {
+    let creation_date = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    build_frontmatter_data_with_timestamp(
+        markdown,
+        source_path,
+        output_path,
+        options,
+        creation_date,
+    )
+}
+
+fn build_frontmatter_data_with_timestamp(
+    markdown: &str,
+    source_path: &Path,
+    output_path: Option<&Path>,
+    options: &FrontmatterOptions,
+    creation_date: String,
+) -> FrontmatterData {
+    let title = resolve_title(source_path, output_path);
+    let notebook = resolve_notebook(source_path, output_path, options.notebook.as_deref());
+    let source = compute_relative_source_path(source_path, output_path);
+    let doc_meta = extract_document_metadata(source_path);
+
+    let description = match &options.description {
+        Some(custom) => collapse_whitespace(custom),
+        None => doc_meta
+            .description
+            .as_deref()
+            .map(clean_metadata_description)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extract_description_from_markdown(markdown, &title)),
+    };
+
+    let tags = extract_tags(
+        markdown,
+        &title,
+        &doc_meta.keywords,
+        &options.extra_tags,
+        options.max_tags,
+    );
+
+    FrontmatterData {
+        note_type: if options.note_type.trim().is_empty() {
+            DEFAULT_NOTE_TYPE.to_string()
+        } else {
+            options.note_type.trim().to_string()
+        },
+        title,
+        description,
+        status: collapse_whitespace(&options.status),
+        notebook,
+        tags,
+        source,
+        api: String::new(),
+        creation_date,
+        modification_date: MODIFICATION_DATE_TEMPLATE.to_string(),
+    }
+}
+
+// ============================================================================
+// 1. Path, Title, and Notebook Resolution
+// ============================================================================
+
+/// Resolves the note title from the output Markdown stem (matching `tp.file.title`),
+/// falling back to the source file stem.
+pub fn resolve_title(source_path: &Path, output_path: Option<&Path>) -> String {
+    output_path
+        .and_then(|p| p.file_stem())
+        .or_else(|| source_path.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Resolves the `notebook` field as the immediate parent folder name of the output
+/// Markdown file (matching `tp.file.folder()`), or the source file's parent folder
+/// when writing to stdout.
+pub fn resolve_notebook(
+    source_path: &Path,
+    output_path: Option<&Path>,
+    override_notebook: Option<&str>,
+) -> String {
+    if let Some(custom) = override_notebook {
+        return collapse_whitespace(custom);
+    }
+
+    let target_file = output_path.unwrap_or(source_path);
+    let abs_file = normalize_path_with_existing_ancestor(target_file);
+    abs_file
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Computes the relative path from the output `.md` file's directory (or CWD when
+/// `output_path` is `None`) to `source_path`, always formatted with `/` separators.
+pub fn compute_relative_source_path(source_path: &Path, output_path: Option<&Path>) -> String {
+    let abs_source = normalize_path_with_existing_ancestor(source_path);
+    let base_dir = match output_path {
+        Some(out) => {
+            let abs_out = normalize_path_with_existing_ancestor(out);
+            abs_out
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+        None => std::env::current_dir()
+            .map(|cwd| normalize_path_with_existing_ancestor(&cwd))
+            .unwrap_or_else(|_| PathBuf::from(".")),
+    };
+
+    if let Some(rel) = relative_path_between(&base_dir, &abs_source) {
+        path_to_forward_slashes(&rel)
+    } else {
+        path_to_forward_slashes(&abs_source)
+    }
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the remaining
+/// non-existent components, ensuring symlink consistency (e.g. `/var` vs `/private/var`
+/// on macOS) even when the target directory has not yet been created.
+fn normalize_path_with_existing_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        lexical_clean(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => lexical_clean(&cwd.join(path)),
+            Err(_) => lexical_clean(path),
+        }
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+
+    let mut tail = Vec::new();
+    let mut cursor = abs.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists() {
+            if let Ok(mut base) = std::fs::canonicalize(parent) {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return base;
+            }
+            break;
+        }
+        cursor = parent;
+    }
+
+    abs
+}
+
+/// Lexically resolves `.` and `..` path components without touching the filesystem.
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Computes a relative `PathBuf` from directory `from_dir` to `to_path`.
+fn relative_path_between(from_dir: &Path, to_path: &Path) -> Option<PathBuf> {
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_path.components().collect();
+
+    // Ensure prefixes/roots match (important on Windows drive letters).
+    if from_comps.first() != to_comps.first() {
+        return None;
+    }
+
+    let common_len = from_comps
+        .iter()
+        .zip(to_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut result = PathBuf::new();
+    for _ in common_len..from_comps.len() {
+        result.push("..");
+    }
+    for comp in &to_comps[common_len..] {
+        result.push(comp.as_os_str());
+    }
+
+    if result.as_os_str().is_empty() {
+        result.push(".");
+    }
+    Some(result)
+}
+
+fn path_to_forward_slashes(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
+            Component::RootDir => Some(String::new()),
+            Component::CurDir => Some(".".to_string()),
+            Component::ParentDir => Some("..".to_string()),
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+        })
+        .collect();
+
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 && parts[0].is_empty() {
+        return "/".to_string();
+    }
+    parts.join("/")
+}
+
+// ============================================================================
+// 2. Embedded Document Metadata Extraction (PDF, OOXML, ODF, EPUB)
+// ============================================================================
+
+const MAX_METADATA_XML_BYTES: u64 = 512 * 1024;
+
+/// Best-effort extraction of embedded `description` and `keywords` from supported
+/// document formats. Never returns an error; falls back to empty metadata if absent.
+pub fn extract_document_metadata(source_path: &Path) -> DocumentMetadata {
+    let Some(ext) = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return DocumentMetadata::default();
+    };
+
+    match ext.as_str() {
+        "pdf" => extract_pdf_metadata(source_path).unwrap_or_default(),
+        "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "ppsm" => {
+            extract_ooxml_metadata(source_path).unwrap_or_default()
+        }
+        "odt" | "ods" | "odp" => extract_odf_metadata(source_path).unwrap_or_default(),
+        "epub" => extract_epub_metadata(source_path).unwrap_or_default(),
+        _ => DocumentMetadata::default(),
+    }
+}
+
+fn extract_pdf_metadata(path: &Path) -> Option<DocumentMetadata> {
+    let doc = lopdf::Document::load(path).ok()?;
+    let info_obj = doc.trailer.get(b"Info").ok()?;
+    let info_dict = match info_obj {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?.as_dict().ok()?,
+        lopdf::Object::Dictionary(dict) => dict,
+        _ => return None,
+    };
+
+    let mut meta = DocumentMetadata::default();
+
+    if let Some(subject) = pdf_dict_string(&doc, info_dict, b"Subject") {
+        let cleaned = collapse_whitespace(&subject);
+        if !cleaned.is_empty() {
+            meta.description = Some(cleaned);
+        }
+    }
+
+    if let Some(kw) = pdf_dict_string(&doc, info_dict, b"Keywords") {
+        meta.keywords.extend(split_keyword_string(&kw));
+    }
+
+    Some(meta)
+}
+
+fn pdf_dict_string(
+    doc: &lopdf::Document,
+    dict: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
+    let obj = dict.get(key).ok()?;
+    let resolved = match obj {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+
+    match resolved {
+        lopdf::Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        lopdf::Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => None,
+    }
+}
+
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    // UTF-16BE with BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // UTF-16LE with BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // UTF-8 if valid, otherwise Latin-1 / PDFDocEncoding fallback
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        utf8.to_string()
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
+    }
+}
+
+fn read_zip_entry_string(archive: &mut zip::ZipArchive<File>, entry_name: &str) -> Option<String> {
+    let file = archive.by_name(entry_name).ok()?;
+    let mut limited = file.take(MAX_METADATA_XML_BYTES);
+    let mut content = String::new();
+    limited.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
+fn extract_ooxml_metadata(path: &Path) -> Option<DocumentMetadata> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let xml = read_zip_entry_string(&mut archive, "docProps/core.xml")?;
+    Some(parse_xml_metadata(&xml))
+}
+
+fn extract_odf_metadata(path: &Path) -> Option<DocumentMetadata> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let xml = read_zip_entry_string(&mut archive, "meta.xml")?;
+    Some(parse_xml_metadata(&xml))
+}
+
+fn extract_epub_metadata(path: &Path) -> Option<DocumentMetadata> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+
+    // Locate OPF via META-INF/container.xml first, then fallback to first *.opf entry.
+    let opf_path = read_zip_entry_string(&mut archive, "META-INF/container.xml")
+        .and_then(|xml| find_epub_opf_path(&xml))
+        .or_else(|| {
+            for i in 0..archive.len() {
+                if let Ok(entry) = archive.by_index(i)
+                    && let Ok(name_cow) = entry.name()
+                {
+                    let name = name_cow.into_owned();
+                    if name.to_ascii_lowercase().ends_with(".opf") {
+                        return Some(name);
+                    }
+                }
+            }
+            None
+        })?;
+
+    let xml = read_zip_entry_string(&mut archive, &opf_path)?;
+    Some(parse_xml_metadata(&xml))
+}
+
+fn find_epub_opf_path(container_xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(container_xml);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let qname = e.name();
+                let local = xml_local_name(qname.as_ref());
+                if local.eq_ignore_ascii_case("rootfile") {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"full-path") {
+                            let val = String::from_utf8_lossy(attr.value.as_ref()).into_owned();
+                            if !val.is_empty() {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_xml_metadata(xml: &str) -> DocumentMetadata {
+    let mut reader = Reader::from_str(xml);
+
+    let mut description: Option<String> = None;
+    let mut subjects: Vec<String> = Vec::new();
+    let mut keywords: Vec<String> = Vec::new();
+    let mut current_tag: Option<String> = None;
+    let mut current_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let qname = e.name();
+                let local = xml_local_name(qname.as_ref()).to_ascii_lowercase();
+                if matches!(
+                    local.as_str(),
+                    "description" | "subject" | "keywords" | "keyword"
+                ) {
+                    current_tag = Some(local);
+                    current_buf.clear();
+                } else {
+                    current_tag = None;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if current_tag.is_some()
+                    && let Ok(raw) = std::str::from_utf8(e.as_ref())
+                {
+                    let unescaped = quick_xml::escape::unescape(raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.to_string());
+                    current_buf.push_str(&unescaped);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if current_tag.is_some()
+                    && let Ok(name) = std::str::from_utf8(e.as_ref())
+                {
+                    let entity = format!("&{name};");
+                    if let Ok(resolved) = quick_xml::escape::unescape(&entity) {
+                        current_buf.push_str(&resolved);
+                    }
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if current_tag.is_some() {
+                    let raw = String::from_utf8_lossy(e.as_ref());
+                    current_buf.push_str(&raw);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(tag) = current_tag.take() {
+                    let cleaned = collapse_whitespace(&strip_html_tags(&current_buf));
+                    if !cleaned.is_empty() {
+                        match tag.as_str() {
+                            "description" => {
+                                if description.is_none() {
+                                    description = Some(cleaned);
+                                }
+                            }
+                            "subject" => subjects.push(cleaned),
+                            "keywords" | "keyword" => {
+                                keywords.extend(split_keyword_string(&cleaned));
+                            }
+                            _ => {}
+                        }
+                    }
+                    current_buf.clear();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    // If no explicit dc:description exists, a single sentence-like dc:subject can serve as
+    // description; shorter subjects become keyword candidates.
+    for subj in subjects {
+        if description.is_none() && subj.split_whitespace().count() >= 5 {
+            description = Some(subj);
+        } else {
+            keywords.extend(split_keyword_string(&subj));
+        }
+    }
+
+    DocumentMetadata {
+        description,
+        keywords,
+    }
+}
+
+fn xml_local_name(full: &[u8]) -> &str {
+    let s = std::str::from_utf8(full).unwrap_or("");
+    s.rsplit(':').next().unwrap_or(s)
+}
+
+fn split_keyword_string(raw: &str) -> Vec<String> {
+    raw.split([',', ';', '\n', '\r', '|'])
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+// ============================================================================
+// 3. Heuristic Description Extraction from Markdown
+// ============================================================================
+
+const MAX_DESCRIPTION_CHARS: usize = 200;
+
+fn clean_metadata_description(raw: &str) -> String {
+    let stripped = collapse_whitespace(&strip_html_tags(raw));
+    if stripped.is_empty() || is_boilerplate_text(&stripped) {
+        return String::new();
+    }
+    truncate_to_single_sentence(&stripped, MAX_DESCRIPTION_CHARS)
+}
+
+/// Extracts a concise single-sentence description from converted Markdown content,
+/// skipping cover noise, headings, tables of contents, copyright notices, code blocks,
+/// and Markdown tables.
+pub fn extract_description_from_markdown(markdown: &str, title: &str) -> String {
+    let norm_title = normalize_for_comparison(title);
+    let mut in_code_block = false;
+    let mut in_toc_section = false;
+    let mut toc_heading_level: usize = 0;
+
+    let mut current_para: Vec<String> = Vec::new();
+    let mut fallback_subtitle: Option<String> = None;
+
+    let flush_candidate = |lines: &mut Vec<String>,
+                           fallback_subtitle: &mut Option<String>|
+     -> Option<String> {
+        if lines.is_empty() {
+            return None;
+        }
+        let joined = lines.join(" ");
+        lines.clear();
+
+        let cleaned = clean_markdown_inline(&joined);
+        if cleaned.is_empty() {
+            return None;
+        }
+
+        if is_noise_paragraph(&cleaned, &norm_title) {
+            return None;
+        }
+
+        let words = cleaned.split_whitespace().count();
+        let has_sentence_punct = cleaned.contains(". ")
+            || cleaned.ends_with('.')
+            || cleaned.ends_with('!')
+            || cleaned.ends_with('?');
+
+        if words >= 7 && has_sentence_punct {
+            return Some(truncate_to_single_sentence(&cleaned, MAX_DESCRIPTION_CHARS));
+        }
+
+        if fallback_subtitle.is_none() && (4..=24).contains(&words) && cleaned.chars().count() >= 25
+        {
+            *fallback_subtitle = Some(truncate_to_single_sentence(&cleaned, MAX_DESCRIPTION_CHARS));
+        }
+        None
+    };
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+
+        // Toggle fenced code blocks
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if let Some(found) = flush_candidate(&mut current_para, &mut fallback_subtitle) {
+                return found;
+            }
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block {
+            continue;
+        }
+
+        // Blank line terminates paragraph
+        if trimmed.is_empty() {
+            if let Some(found) = flush_candidate(&mut current_para, &mut fallback_subtitle) {
+                return found;
+            }
+            continue;
+        }
+
+        // Heading detection + TOC section tracking
+        if let Some((level, heading_text)) = parse_markdown_heading(trimmed) {
+            if let Some(found) = flush_candidate(&mut current_para, &mut fallback_subtitle) {
+                return found;
+            }
+            if is_toc_heading(heading_text) {
+                in_toc_section = true;
+                toc_heading_level = level;
+            } else if in_toc_section && level <= toc_heading_level {
+                in_toc_section = false;
+            }
+            continue;
+        }
+
+        // Skip TOC content until next heading or until clearly outside TOC
+        if in_toc_section {
+            // If we hit a non-TOC prose paragraph (long sentence with punctuation and no trailing page number),
+            // allow exiting TOC heuristically (important for PDFs where TOC wasn't followed by equal-level heading).
+            if is_toc_entry_line(trimmed) || is_list_item(trimmed) {
+                continue;
+            }
+            let cleaned_probe = clean_markdown_inline(trimmed);
+            let words = cleaned_probe.split_whitespace().count();
+            if words >= 10
+                && (cleaned_probe.contains(". ") || cleaned_probe.ends_with('.'))
+                && !is_noise_paragraph(&cleaned_probe, &norm_title)
+            {
+                in_toc_section = false;
+            } else {
+                continue;
+            }
+        }
+
+        // Skip horizontal rules, tables, images, standalone HTML tags, list items, TOC lines
+        if is_horizontal_rule(trimmed)
+            || is_table_line(trimmed)
+            || is_list_item(trimmed)
+            || is_toc_entry_line(trimmed)
+            || is_standalone_html_or_image(trimmed)
+        {
+            if let Some(found) = flush_candidate(&mut current_para, &mut fallback_subtitle) {
+                return found;
+            }
+            continue;
+        }
+
+        // Strip leading blockquote markers `>`
+        let content = trimmed.trim_start_matches('>').trim();
+        if !content.is_empty() {
+            current_para.push(content.to_string());
+        }
+    }
+
+    if let Some(found) = flush_candidate(&mut current_para, &mut fallback_subtitle) {
+        return found;
+    }
+
+    fallback_subtitle.unwrap_or_default()
+}
+
+fn parse_markdown_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if rest.starts_with(' ') || rest.starts_with('\t') {
+        Some((hashes, rest.trim().trim_end_matches('#').trim()))
+    } else {
+        None
+    }
+}
+
+fn is_toc_heading(heading: &str) -> bool {
+    let norm = normalize_for_comparison(heading);
+    matches!(
+        norm.as_str(),
+        "tableofcontents" | "contents" | "inhaltsverzeichnis" | "inhalt" | "toc"
+    )
+}
+
+fn is_toc_entry_line(trimmed: &str) -> bool {
+    // Pattern like "Chapter 1: Getting Started\t5" or "Introduction 2" or "Section ... 14"
+    if trimmed.contains('\t') {
+        if let Some(last) = trimmed.split('\t').next_back() {
+            let last_t = last.trim();
+            if !last_t.is_empty() && last_t.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if trimmed.contains("...") || trimmed.contains(". . .") {
+        return true;
+    }
+    // Line ending with a small page number after whitespace (not a year like 2026)
+    let mut parts = trimmed.split_whitespace().rev();
+    if let (Some(last), Some(prev)) = (parts.next(), parts.next()) {
+        if last.len() <= 3
+            && last.chars().all(|c| c.is_ascii_digit())
+            && !prev.ends_with('.')
+            && trimmed.len() < 110
+            && !trimmed.contains(". ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let no_escape = trimmed.replace('\\', "");
+    let chars: Vec<char> = no_escape.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.len() >= 3 && chars.iter().all(|&c| c == '-' || c == '*' || c == '_')
+}
+
+fn is_table_line(trimmed: &str) -> bool {
+    trimmed.starts_with('|') || (trimmed.matches('|').count() >= 2)
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("• ")
+    {
+        return true;
+    }
+    // Numbered list item like "1. foo" or "2) foo"
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 4 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_standalone_html_or_image(trimmed: &str) -> bool {
+    (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        || (trimmed.starts_with("![") && trimmed.ends_with(')'))
+}
+
+fn is_noise_paragraph(cleaned: &str, norm_title: &str) -> bool {
+    if cleaned.chars().count() < 20 {
+        return true;
+    }
+    // Exact or near-exact repeat of the document title
+    let norm = normalize_for_comparison(cleaned);
+    if !norm_title.is_empty() && (norm == norm_title || norm_title.contains(&norm)) {
+        return true;
+    }
+    // Pure URL
+    if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+        return true;
+    }
+    // Boilerplate / copyright / publisher notices
+    if is_boilerplate_text(cleaned) {
+        return true;
+    }
+    // Mostly ALL-CAPS cover text (e.g. "AUTOMATION MEMORY PRIVATE LOCAL POWERFUL")
+    let letters: Vec<char> = cleaned.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.is_empty() {
+        return true;
+    }
+    let upper_count = letters.iter().filter(|c| c.is_uppercase()).count();
+    if letters.len() >= 12 && (upper_count * 100 / letters.len()) >= 65 {
+        return true;
+    }
+    false
+}
+
+fn is_boilerplate_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "this book is available at",
+        "this is a leanpub book",
+        "this version was published on",
+        "lean publishing process",
+        "all rights reserved",
+        "alle rechte vorbehalten",
+        "copyright ©",
+        "© 19",
+        "© 20",
+        "isbn ",
+        "isbn:",
+        "table of contents",
+        "inhaltsverzeichnis",
+        "publisher's logo",
+        "printed in ",
+        "published by ",
+        "veröffentlicht von ",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Removes common inline Markdown syntax while preserving readable text.
+fn clean_markdown_inline(input: &str) -> String {
+    let no_html = strip_html_tags(input);
+    let mut out = String::with_capacity(no_html.len());
+    let bytes = no_html.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Image: ![alt](url) -> skip
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some(end) = skip_markdown_link_or_image(&no_html, i + 1) {
+                i = end;
+                continue;
+            }
+        }
+        // Link: [label](url) -> keep label (unless label itself is a URL)
+        if bytes[i] == b'[' {
+            if let Some((label, end)) = parse_markdown_link(&no_html, i) {
+                let trimmed_label = label.trim();
+                if !trimmed_label.starts_with("http://") && !trimmed_label.starts_with("https://") {
+                    out.push_str(trimmed_label);
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Backslash escape for punctuation
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1] as char;
+            if matches!(next, '*' | '_' | '[' | ']' | '(' | ')' | '#' | '`' | '~' | '>') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+        }
+        // Strip emphasis & inline code markers
+        if matches!(bytes[i], b'*' | b'`' | b'~') {
+            i += 1;
+            continue;
+        }
+        // Advance one UTF-8 character
+        let ch = no_html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    collapse_whitespace(&out)
+}
+
+fn parse_markdown_link(s: &str, open_bracket: usize) -> Option<(&str, usize)> {
+    let rest = &s[open_bracket + 1..];
+    let close_bracket_rel = rest.find(']')?;
+    let label = &rest[..close_bracket_rel];
+    let after_bracket = open_bracket + 1 + close_bracket_rel + 1;
+    if s.as_bytes().get(after_bracket) != Some(&b'(') {
+        return None;
+    }
+    let after_paren = &s[after_bracket + 1..];
+    let close_paren_rel = after_paren.find(')')?;
+    let end = after_bracket + 1 + close_paren_rel + 1;
+    Some((label, end))
+}
+
+fn skip_markdown_link_or_image(s: &str, open_bracket: usize) -> Option<usize> {
+    parse_markdown_link(s, open_bracket).map(|(_, end)| end)
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn truncate_to_single_sentence(text: &str, max_chars: usize) -> String {
+    let cleaned = collapse_whitespace(text);
+    let sentence = extract_first_sentence(&cleaned);
+    if sentence.chars().count() <= max_chars {
+        return sentence.to_string();
+    }
+
+    // Truncate cleanly at a word boundary
+    let mut end_byte = 0;
+    for (idx, (byte_pos, _)) in sentence.char_indices().enumerate() {
+        if idx >= max_chars.saturating_sub(1) {
+            break;
+        }
+        end_byte = byte_pos;
+    }
+    let slice = &sentence[..end_byte];
+    let cut = slice
+        .rfind(char::is_whitespace)
+        .filter(|&pos| pos > slice.len() / 2)
+        .unwrap_or(slice.len());
+    let trimmed = slice[..cut].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–')
+    });
+    format!("{trimmed}…")
+}
+
+fn extract_first_sentence(text: &str) -> &str {
+    const ABBREVIATIONS: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "dr.", "mr.", "mrs.", "ms.", "prof.", "fig.", "no.", "vol.",
+        "z.b.", "bzw.", "ca.", "usw.", "vgl.", "inkl.", "exkl.", "ggf.", "abs.", "art.", "nr.",
+    ];
+
+    let bytes = text.as_bytes();
+    for (i, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next_pos = i + ch.len_utf8();
+            let at_end = next_pos >= bytes.len();
+            let followed_by_space = !at_end && text[next_pos..].starts_with(char::is_whitespace);
+
+            if at_end || followed_by_space {
+                let candidate = &text[..next_pos];
+                // Avoid splitting on short abbreviations or version numbers (e.g. "v2.0")
+                if ch == '.' {
+                    let last_word = candidate
+                        .split_whitespace()
+                        .next_back()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ABBREVIATIONS.contains(&last_word.as_str()) {
+                        continue;
+                    }
+                    // Single-letter initial like "J." or "A."
+                    if last_word.chars().count() <= 2 && last_word.ends_with('.') {
+                        continue;
+                    }
+                }
+                if candidate.chars().count() >= 25 {
+                    return candidate.trim();
+                }
+            }
+        }
+    }
+    text.trim()
+}
+
+// ============================================================================
+// 4. Content Keyword / Tag Extraction (Pure Rust)
+// ============================================================================
+
+/// Extracts up to `max_tags` content-based Obsidian tags combining explicit CLI tags,
+/// embedded document keywords, and weighted keyword extraction from title, headings,
+/// and Markdown body.
+pub fn extract_tags(
+    markdown: &str,
+    title: &str,
+    metadata_keywords: &[String],
+    extra_tags: &[String],
+    max_tags: usize,
+) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. Explicit CLI --tag values always come first
+    for raw in extra_tags {
+        if let Some(tag) = normalize_tag(raw)
+            && seen.insert(tag.clone())
+        {
+            result.push(tag);
+        }
+    }
+
+    if max_tags == 0 {
+        return result;
+    }
+
+    // 2. Embedded document metadata keywords (filtered for stopwords & noise)
+    for raw in metadata_keywords {
+        if result.len() >= max_tags {
+            return result;
+        }
+        if let Some(tag) = normalize_tag(raw)
+            && !is_stopword(&tag)
+            && seen.insert(tag.clone())
+        {
+            result.push(tag);
+        }
+    }
+
+    if result.len() >= max_tags {
+        return result;
+    }
+
+    // 3. Weighted keyword extraction from Title + Headings + Body
+    let mut title_hits: HashMap<String, usize> = HashMap::new();
+    let mut heading_hits: HashMap<String, usize> = HashMap::new();
+    let mut body_hits: HashMap<String, usize> = HashMap::new();
+
+    for tok in tokenize_keywords(title) {
+        *title_hits.entry(tok).or_insert(0) += 1;
+    }
+
+    let mut in_code_block = false;
+    let mut in_toc_section = false;
+    let mut toc_heading_level: usize = 0;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block || trimmed.is_empty() || is_horizontal_rule(trimmed) {
+            continue;
+        }
+
+        if let Some((level, heading_text)) = parse_markdown_heading(trimmed) {
+            if is_toc_heading(heading_text) {
+                in_toc_section = true;
+                toc_heading_level = level;
+                continue;
+            }
+            if in_toc_section && level <= toc_heading_level {
+                in_toc_section = false;
+            }
+            if !in_toc_section {
+                let cleaned = clean_markdown_inline(heading_text);
+                for tok in tokenize_keywords(&cleaned) {
+                    *heading_hits.entry(tok).or_insert(0) += 1;
+                }
+            }
+            continue;
+        }
+
+        if in_toc_section {
+            if is_toc_entry_line(trimmed) || is_list_item(trimmed) {
+                continue;
+            }
+            // Allow exiting TOC if clearly prose
+            if trimmed.len() > 80 && trimmed.contains(". ") {
+                in_toc_section = false;
+            } else {
+                continue;
+            }
+        }
+
+        if is_toc_entry_line(trimmed) || is_standalone_html_or_image(trimmed) {
+            continue;
+        }
+
+        let cleaned = clean_markdown_inline(trimmed);
+        if is_boilerplate_text(&cleaned) {
+            continue;
+        }
+        for tok in tokenize_keywords(&cleaned) {
+            *body_hits.entry(tok).or_insert(0) += 1;
+        }
+    }
+
+    // Collect all candidate tokens and score them
+    let mut all_tokens: HashSet<String> = HashSet::new();
+    all_tokens.extend(title_hits.keys().cloned());
+    all_tokens.extend(heading_hits.keys().cloned());
+    all_tokens.extend(body_hits.keys().cloned());
+
+    let mut raw_scores: HashMap<String, f64> = HashMap::with_capacity(all_tokens.len());
+    for tok in all_tokens {
+        let t_cnt = *title_hits.get(&tok).unwrap_or(&0);
+        let h_cnt = *heading_hits.get(&tok).unwrap_or(&0);
+        let b_cnt = *body_hits.get(&tok).unwrap_or(&0);
+
+        let mut score = 0.0;
+        if t_cnt > 0 {
+            score += 8.0;
+        }
+        if h_cnt > 0 {
+            score += 4.5 * (1.0 + (h_cnt as f64).ln());
+        }
+        if b_cnt > 0 {
+            score += 1.8 * (b_cnt as f64).ln_1p();
+        }
+        // Boost words that appear both in headings/title AND in the body text
+        if (t_cnt > 0 || h_cnt > 0) && b_cnt > 0 {
+            score *= 1.3;
+        }
+        // Slight preference for substantive domain words over very short words
+        if tok.chars().count() >= 5 {
+            score *= 1.05;
+        }
+        raw_scores.insert(tok, score);
+    }
+
+    // Merge simple English/German plural pairs (e.g. "model" + "models") so we don't
+    // spend two tag slots on the same concept.
+    let merged_scores = merge_simple_plurals(raw_scores);
+
+    let mut ranked: Vec<(String, f64)> = merged_scores.into_iter().collect();
+    ranked.sort_by(|(a_tok, a_score), (b_tok, b_score)| {
+        b_score
+            .partial_cmp(a_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a_tok.cmp(b_tok))
+    });
+
+    for (tok, _score) in ranked {
+        if result.len() >= max_tags {
+            break;
+        }
+        if seen.insert(tok.clone()) {
+            result.push(tok);
+        }
+    }
+
+    result
+}
+
+fn merge_simple_plurals(scores: HashMap<String, f64>) -> HashMap<String, f64> {
+    let mut keys: Vec<String> = scores.keys().cloned().collect();
+    keys.sort();
+
+    let mut merged = scores;
+    for key in keys {
+        if key.len() < 5 || !key.ends_with('s') || key.ends_with("ss") {
+            continue;
+        }
+        let singular = &key[..key.len() - 1];
+        if let (Some(&plural_score), Some(&sing_score)) = (merged.get(&key), merged.get(singular)) {
+            let combined = plural_score + sing_score * 0.85;
+            if sing_score >= plural_score * 0.6 {
+                merged.insert(singular.to_string(), combined);
+                merged.remove(&key);
+            } else {
+                merged.insert(key.clone(), combined);
+                merged.remove(singular);
+            }
+        }
+    }
+    merged
+}
+
+fn tokenize_keywords(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    // Split on whitespace first so we can skip URLs and email addresses cleanly
+    for raw_word in text.split_whitespace() {
+        let lower_raw = raw_word.to_ascii_lowercase();
+        if lower_raw.starts_with("http://")
+            || lower_raw.starts_with("https://")
+            || lower_raw.starts_with("www.")
+            || lower_raw.contains('@')
+        {
+            continue;
+        }
+
+        // Split compound separators (e.g. slashes, underscores, punctuation) into word pieces
+        let mut buf = String::new();
+        for ch in raw_word.chars() {
+            if ch.is_alphanumeric() {
+                for lc in ch.to_lowercase() {
+                    buf.push(lc);
+                }
+            } else if !buf.is_empty() {
+                if let Some(tok) = filter_keyword_token(&buf) {
+                    tokens.push(tok);
+                }
+                buf.clear();
+            }
+        }
+        if !buf.is_empty()
+            && let Some(tok) = filter_keyword_token(&buf)
+        {
+            tokens.push(tok);
+        }
+    }
+    tokens
+}
+
+fn filter_keyword_token(raw: &str) -> Option<String> {
+    let tok = raw.trim();
+    let char_len = tok.chars().count();
+    if char_len > 32 {
+        return None;
+    }
+    if tok.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // Reject tokens that are mostly digits (e.g. "2026a", "v1", "100ms")
+    let alpha_count = tok.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 2 {
+        return None;
+    }
+    if char_len < 3 && !is_allowed_short_tag(tok) {
+        return None;
+    }
+    if is_stopword(tok) {
+        return None;
+    }
+    Some(tok.to_string())
+}
+
+fn is_allowed_short_tag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ai" | "ml" | "ki" | "db" | "ui" | "ux" | "go" | "ci" | "cd" | "io" | "ip" | "os" | "qa"
+    )
+}
+
+/// Normalizes an explicit or metadata tag to an Obsidian-compatible tag string.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_sep = false;
+
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        } else if matches!(ch, ' ' | '-' | '_' | '/') && !out.is_empty() && !prev_sep {
+            out.push(if ch == '/' { '/' } else { '-' });
+            prev_sep = true;
+        }
+    }
+
+    let cleaned = out.trim_matches(['-', '/']).to_string();
+    let char_len = cleaned.chars().count();
+    if char_len == 0 || char_len > 40 {
+        return None;
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    if char_len < 3 && !is_allowed_short_tag(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+// Sorted in strict Rust `&str` (UTF-8) order for O(log n) binary search.
+const STOPWORDS: &[&str] = &[
+    "aber", "about", "above", "abschnitt", "across", "after", "again", "against", "all", "alle",
+    "allem", "allen", "aller", "alles", "already", "also", "always", "among", "and", "ander",
+    "andere", "anderem", "anderen", "anderer", "anderes", "anhang", "another", "any", "appendix",
+    "are", "around", "auch", "auf", "aus", "author", "back", "based", "because", "been", "before",
+    "bei", "beide", "beim", "being", "beispiel", "beispiele", "below", "bereits", "best",
+    "better", "between", "big", "bin", "bis", "bist", "book", "books", "both", "buch", "build",
+    "building", "but", "by", "can", "cannot", "case", "cases", "chapter", "chapters", "check",
+    "clear", "come", "common", "complete", "conclusion", "content", "contents", "copyright",
+    "could", "create", "creating", "current", "dabei", "dadurch", "dafür", "dagegen", "daher",
+    "damit", "danach", "dann", "darauf", "daraus", "darin", "darum", "darüber", "das", "dass",
+    "dazu", "dein", "deine", "dem", "den", "denn", "der", "deren", "des", "deshalb", "dessen",
+    "details", "dich", "did", "die", "dies", "diese", "diesem", "diesen", "dieser", "dieses",
+    "different", "dir", "doch", "does", "doing", "dokument", "dokumente", "done", "dont", "dort",
+    "down", "durch", "during", "each", "eben", "edition", "eigen", "eigene", "ein", "eine",
+    "einem", "einen", "einer", "eines", "einige", "einleitung", "else", "end", "end-to-end",
+    "enough", "enthalten", "ergibt", "erst", "erste", "ersten", "etc", "etwa", "etwas", "euch",
+    "euer", "eure", "even", "every", "everything", "example", "examples", "falls", "fast",
+    "fazit", "few", "figure", "figures", "file", "files", "find", "first", "following", "for",
+    "found", "four", "from", "full", "für", "ganz", "ganze", "gar", "geben", "gegen", "gehen",
+    "geht", "genau", "get", "getting", "gibt", "give", "given", "gives", "good", "great", "guide",
+    "habe", "haben", "habt", "had", "handbook", "handbuch", "has", "hast", "hat", "hatte",
+    "hatten", "have", "having", "help", "her", "here", "hier", "high", "him", "hin", "hinter",
+    "his", "how", "however", "ich", "ihm", "ihn", "ihnen", "ihr", "ihre", "ihrem", "ihren",
+    "ihrer", "ihres", "immer", "important", "index", "info", "information", "inhalt",
+    "inhaltsverzeichnis", "instead", "into", "introduction", "ist", "its", "itself", "jede",
+    "jedem", "jeden", "jeder", "jedes", "jedoch", "jetzt", "just", "kann", "kannst", "kapitel",
+    "keep", "kein", "keine", "keinem", "keinen", "keiner", "keines", "key", "know", "können",
+    "könnte", "large", "last", "later", "leanpub", "learn", "less", "let", "level", "like",
+    "line", "lines", "list", "little", "long", "look", "machen", "macht", "made", "main", "make",
+    "makes", "making", "man", "manche", "manual", "many", "may", "maybe", "mehr", "mein", "meine",
+    "meinem", "meinen", "meiner", "meines", "mich", "might", "mir", "mit", "mode", "more", "most",
+    "much", "muss", "musst", "must", "müssen", "müsst", "nach", "nachdem", "name", "names",
+    "natürlich", "neben", "need", "needed", "needs", "nein", "neue", "neuen", "neuer", "neues",
+    "never", "new", "next", "nicht", "nichts", "noch", "non", "none", "not", "note", "notes",
+    "now", "number", "nur", "oben", "oder", "off", "often", "ohne", "one", "ones", "only", "open",
+    "order", "other", "others", "our", "out", "over", "overview", "own", "page", "pages", "part",
+    "parts", "per", "please", "point", "points", "possible", "preface", "prerequisites",
+    "problem", "problems", "provide", "provides", "publication", "publications", "published",
+    "publisher", "put", "quick", "rather", "read", "reader", "reading", "real", "really", "recht",
+    "rechte", "reference", "references", "result", "results", "right", "rights", "run", "running",
+    "same", "say", "schon", "section", "sections", "see", "sehr", "sein", "seine", "seinem",
+    "seinen", "seiner", "seines", "seit", "seite", "seiten", "selbst", "set", "setting", "setup",
+    "several", "shall", "she", "should", "show", "shows", "sich", "sie", "simple", "since",
+    "sind", "single", "small", "sobald", "sodass", "sofort", "sogar", "solche", "soll", "sollen",
+    "sollte", "sollten", "some", "something", "sondern", "sonst", "sowie", "start", "started",
+    "starting", "state", "step", "steps", "still", "such", "summary", "sure", "system", "systems",
+    "table", "tables", "take", "takes", "taking", "teil", "teile", "tell", "than", "that", "the",
+    "their", "them", "themselves", "then", "there", "these", "they", "thing", "things", "think",
+    "this", "those", "though", "three", "through", "time", "times", "title", "toc", "together",
+    "too", "top", "total", "toward", "towards", "trotz", "true", "try", "two", "type", "types",
+    "und", "under", "understand", "understanding", "uns", "unser", "unsere", "unserem", "unseren",
+    "unserer", "unter", "until", "upon", "use", "used", "useful", "user", "users", "uses",
+    "using", "value", "values", "various", "version", "very", "via", "viel", "viele", "vielen",
+    "vielleicht", "vom", "von", "vor", "want", "war", "waren", "warst", "warum", "was", "way",
+    "ways", "web", "weil", "weit", "weiter", "weitere", "weiteren", "welche", "welchem",
+    "welchen", "welcher", "welches", "well", "wenig", "wenige", "wenn", "wer", "werde", "werden",
+    "werdet", "were", "what", "when", "where", "whether", "which", "while", "who", "whole", "why",
+    "wichtig", "wie", "wieder", "will", "wir", "wird", "wirklich", "wirst", "with", "within",
+    "without", "wo", "work", "working", "works", "world", "would", "write", "writing", "written",
+    "www", "während", "year", "years", "yes", "yet", "you", "your", "yours", "yourself", "zum",
+    "zur", "zusammen", "zusammenfassung", "zwar", "zwischen", "über", "überblick",
+];
+
+fn is_stopword(word: &str) -> bool {
+    STOPWORDS.binary_search(&word).is_ok()
+}
+
+// ============================================================================
+// 5. YAML & Text Utilities
+// ============================================================================
+
+fn format_yaml_double_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_yaml_plain_or_quoted(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "\"\"".to_string();
+    }
+    let is_safe_plain = trimmed
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/'))
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+        );
+    if is_safe_plain {
+        trimmed.to_string()
+    } else {
+        format_yaml_double_quoted(trimmed)
+    }
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_for_comparison(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn test_relative_source_path_same_and_nested_dirs() -> anyhow::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "documents_to_md_fm_rel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs/sub"))?;
+        fs::create_dir_all(base.join("out/sub"))?;
+
+        let src_file = base.join("docs/sub/report.docx");
+        File::create(&src_file)?;
+
+        // Same directory
+        let out_same = base.join("docs/sub/report.md");
+        assert_eq!(
+            compute_relative_source_path(&src_file, Some(&out_same)),
+            "report.docx"
+        );
+
+        // Sibling output tree (non-existent deeper dir too)
+        let out_other = base.join("out/sub/report.md");
+        assert_eq!(
+            compute_relative_source_path(&src_file, Some(&out_other)),
+            "../../docs/sub/report.docx"
+        );
+
+        // Nested output directory that doesn't exist yet
+        let out_new = base.join("docs/sub/md/report.md");
+        assert_eq!(
+            compute_relative_source_path(&src_file, Some(&out_new)),
+            "../report.docx"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn test_frontmatter_render_matches_entity_schema() {
+        let data = FrontmatterData {
+            note_type: "Reference".to_string(),
+            title: "My \"Quoted\" Doc".to_string(),
+            description: "A concise description.".to_string(),
+            status: String::new(),
+            notebook: "research".to_string(),
+            tags: vec!["rust".to_string(), "search".to_string()],
+            source: "../My \"Quoted\" Doc.pdf".to_string(),
+            api: String::new(),
+            creation_date: "2026-11-11 13:56".to_string(),
+            modification_date: MODIFICATION_DATE_TEMPLATE.to_string(),
+        };
+
+        let yaml = data.render_yaml();
+        let expected = "\
+---
+type: Reference
+title: \"My \\\"Quoted\\\" Doc\"
+description: \"A concise description.\"
+status: \"\"
+notebook: \"research\"
+tags: [rust, search]
+uses: []
+depends_on: []
+contains: []
+references: []
+adr: []
+relation: []
+source: \"../My \\\"Quoted\\\" Doc.pdf\"
+api: \"\"
+creation date: 2026-11-11 13:56
+modification date: <% tp.file.last_modified_date(\"YYYY-MM-DD HH:mm:ss\") %>
+---";
+        assert_eq!(yaml, expected);
+    }
+
+    #[test]
+    fn test_description_skips_cover_boilerplate_and_toc() {
+        let md = "\
+# Local AI Search Engine
+
+<a id=\"cover\"></a>
+
+**Local AI Search Engine**
+
+This book is available at [https://leanpub.com/localaisearchengine](https://leanpub.com/localaisearchengine)
+
+This is a [Leanpub](https://leanpub.com) book. Leanpub empowers authors.
+
+© 2026 Steve Publications
+
+## Table of Contents
+
+1. [Introduction](#intro)
+2. [Chapter 1](#ch1)
+
+## Introduction
+
+Modern knowledge workers store thousands of local documents across PDFs and notes. This handbook walks through building a private hybrid search engine from scratch using embeddings and BM25.
+";
+        let desc = extract_description_from_markdown(md, "Local_AI_Search_Engine");
+        assert_eq!(
+            desc,
+            "Modern knowledge workers store thousands of local documents across PDFs and notes."
+        );
+    }
+
+    #[test]
+    fn test_extract_tags_respects_limit_and_content_only() {
+        let md = "\
+# Ollama Assistant Handbook
+
+## Installing Ollama and Managing Local Models
+
+Ollama runs large language models locally with quantized weights and prompt templates.
+
+## Prompt Engineering and Embeddings
+
+Use embeddings and vector retrieval with Ollama models for private RAG assistants.
+";
+        let tags = extract_tags(md, "Ollama_Assistant_Handbook", &[], &[], 5);
+        assert_eq!(tags.len(), 5);
+        assert!(tags.contains(&"ollama".to_string()));
+        assert!(!tags.contains(&"pdf".to_string()));
+        assert!(!tags.contains(&"chapter".to_string()));
+    }
+
+    #[test]
+    fn test_xml_metadata_extraction_ooxml_and_epub() {
+        let core_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                           xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Architecture Spec</dc:title>
+            <dc:description>Overview of the zero-trust encryption pipeline &amp; key rotation.</dc:description>
+            <cp:keywords>encryption, zero-trust; key-management</cp:keywords>
+        </cp:coreProperties>"#;
+
+        let meta = parse_xml_metadata(core_xml);
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Overview of the zero-trust encryption pipeline & key rotation.")
+        );
+        assert_eq!(
+            meta.keywords,
+            vec!["encryption", "zero-trust", "key-management"]
+        );
+    }
+
+    #[test]
+    fn test_stopwords_sorted() {
+        // Strictly sorted in UTF-8 order so binary_search is guaranteed exact
+        for pair in STOPWORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "STOPWORDS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(is_stopword("chapter"));
+        assert!(is_stopword("inhaltsverzeichnis"));
+        assert!(is_stopword("über"));
+        assert!(is_stopword("während"));
+        assert!(is_stopword("the"));
+        assert!(is_stopword("zwischen"));
+        assert!(!is_stopword("ollama"));
+        assert!(!is_stopword("embeddings"));
+        assert!(!is_stopword("rust"));
+    }
+
+    #[test]
+    fn test_apply_frontmatter_disabled_returns_unchanged() -> anyhow::Result<()> {
+        let temp = std::env::temp_dir().join(format!(
+            "documents_to_md_fm_disabled_{}.txt",
+            std::process::id()
+        ));
+        File::create(&temp)?.write_all(b"hello")?;
+        let opts = FrontmatterOptions {
+            enabled: false,
+            ..Default::default()
+        };
+        let out = apply_frontmatter("# Hello\n".to_string(), &temp, None, &opts);
+        assert_eq!(out, "# Hello\n");
+        let _ = fs::remove_file(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn test_extract_existing_frontmatter_cases() {
+        let valid = "---\ntype: ADR\ntitle: \"Custom\"\ntags: [security, rust]\nuses: [Vault]\n---\n\n# Old Body\n";
+        assert_eq!(
+            extract_existing_frontmatter(valid).as_deref(),
+            Some("---\ntype: ADR\ntitle: \"Custom\"\ntags: [security, rust]\nuses: [Vault]\n---")
+        );
+
+        // BOM + CRLF support
+        let bom_crlf = "\u{FEFF}---\r\ntype: Note\r\ntitle: \"Win\"\r\n---\r\n\r\nBody";
+        assert_eq!(
+            extract_existing_frontmatter(bom_crlf).as_deref(),
+            Some("---\r\ntype: Note\r\ntitle: \"Win\"\r\n---")
+        );
+
+        // Horizontal rules without YAML keys must NOT be treated as frontmatter
+        let hr_only = "---\n\nJust a horizontal rule paragraph\n\n---\n";
+        assert!(extract_existing_frontmatter(hr_only).is_none());
+
+        // Missing closing delimiter
+        let unclosed = "---\ntype: Note\ntitle: \"Broken\"\n";
+        assert!(extract_existing_frontmatter(unclosed).is_none());
+
+        // Plain markdown without frontmatter
+        assert!(extract_existing_frontmatter("# Title\n\nSome text.\n").is_none());
+    }
+
+    #[test]
+    fn test_preserve_existing_frontmatter_keeps_curated_metadata() -> anyhow::Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "documents_to_md_preserve_fm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir)?;
+
+        let src_path = temp_dir.join("spec.csv");
+        File::create(&src_path)?.write_all(b"Col\nVal\n")?;
+
+        let md_path = temp_dir.join("spec.md");
+        let curated_fm = "\
+---
+type: Component
+title: \"spec\"
+description: \"Manually curated description for md-ai.\"
+status: \"active\"
+notebook: \"architecture\"
+tags: [curated, graph]
+uses: [Encryption Service]
+depends_on: [Auth Gateway]
+contains: []
+references: []
+adr: [ADR-001]
+relation: []
+source: \"spec.csv\"
+api: \"/v1/spec\"
+creation date: 2026-01-15 09:00
+modification date: <% tp.file.last_modified_date(\"YYYY-MM-DD HH:mm:ss\") %>
+---";
+        fs::write(&md_path, format!("{curated_fm}\n\n# Old outdated body\n"))?;
+
+        let opts = FrontmatterOptions {
+            preserve_existing: true,
+            ..Default::default()
+        };
+        let (result, preserved) = apply_frontmatter_with_status(
+            "# Freshly converted body\n\nUpdated content.\n".to_string(),
+            &src_path,
+            Some(&md_path),
+            &opts,
+        );
+
+        assert!(preserved);
+        assert_eq!(
+            result,
+            format!("{curated_fm}\n\n# Freshly converted body\n\nUpdated content.\n")
+        );
+
+        // If existing file has NO frontmatter, falls back to generating fresh frontmatter
+        let plain_md = temp_dir.join("plain.md");
+        fs::write(&plain_md, "# No frontmatter yet\n")?;
+        let (fallback_res, fallback_preserved) = apply_frontmatter_with_status(
+            "# New content\n".to_string(),
+            &src_path,
+            Some(&plain_md),
+            &opts,
+        );
+        assert!(!fallback_preserved);
+        assert!(fallback_res.starts_with("---\ntype: Reference\n"));
+        assert!(fallback_res.ends_with("# New content\n"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+}

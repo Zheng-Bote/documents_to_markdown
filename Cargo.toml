@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 anydoc = "0.2.5"
 anyhow = "1.0.105"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
@@ -15,6 +16,8 @@ lopdf = { version = "0.45.0", features = ["rayon"] }
 oar-ocr = { version = "0.9.1", default-features = false, features = ["simd", "coreml", "cuda", "tensorrt", "openvino"] }
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "coreml", "cuda", "tensorrt", "openvino"] }
 pdf-inspector = { version = "1.27.1", features = ["ocr"] }
+quick-xml = { version = "0.41.0", default-features = false }
 rayon = "1.12.0"
 sysinfo = "0.40.4"
 walkdir = "2.5.1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

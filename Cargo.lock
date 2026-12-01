@@ -821,6 +821,7 @@ version = "0.2.0"
 dependencies = [
  "anydoc",
  "anyhow",
+ "chrono",
  "clap",
  "dirs",
  "image",
@@ -828,9 +829,11 @@ dependencies = [
  "oar-ocr",
  "ort",
  "pdf-inspector",
+ "quick-xml",
  "rayon",
  "sysinfo",
  "walkdir",
+ "zip",
 ]
 
 [[package]]

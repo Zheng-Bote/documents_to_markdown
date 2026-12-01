@@ -15,6 +15,7 @@ A fast, hardware-adaptive Rust CLI tool for **macOS** and **Linux** that convert
   1. `PDFium` (when `libpdfium.dylib` / `libpdfium.so` is available on the host)
   2. **macOS Native `CoreGraphics` / `Quartz2D`** (`CGPDFDocument` + `CGBitmapContext` + **ARM64 NEON SIMD** RGBA→RGB conversion – works out-of-the-box on every Mac without external PDFium libraries!)
   3. **Pure-Rust `lopdf` XObject Extractor** (extracts embedded raster images directly in Rust)
+- **Automatic Obsidian YAML Frontmatter:** Generates structured YAML frontmatter (matching the `entity.md` schema) by default for every converted Markdown file, including relative `source` link to the converted original file, target folder as `notebook`, local `creation date`, Templater `modification date`, and automatic offline extraction of `description` and up to 5 content `tags` (from embedded PDF/OOXML/ODF/EPUB metadata and weighted Markdown heuristics). Disable anytime via `--no-frontmatter`.
 - **Hardware-Adaptive Optimization & SIMD:**
   Automatically detects CPU architecture, physical/logical core counts, **SIMD instruction sets** (`ARM64 NEON`, `x86_64 AVX-512`, `AVX2+FMA`, `SSE4.1`), system RAM, and GPU/VRAM to adapt worker concurrency, ONNX Execution Providers (`CoreML`, `CUDA`, `OpenVINO`, `Level-3 SIMD CPU`), batch chunk sizes, and render DPI.
 
@@ -86,6 +87,14 @@ Options:
       --hw-profile <PROFILE> Hardware profile for SIMD / threading / GPU tuning [default: auto]
                              [possible values: auto, intel-6c-64g-8vram, mac-m1-32g, mac-m5-max-64g, cpu-simd]
       --hw-info              Display detected computer hardware (CPU, SIMD, RAM, GPU/VRAM) and tuning plan
+      --no-frontmatter       Disable automatic YAML frontmatter generation (enabled by default)
+      --preserve-frontmatter Preserve existing YAML frontmatter when overwriting target `.md` files (updates body only)
+      --type <TYPE>          Note `type` field in generated YAML frontmatter [default: Reference]
+      --notebook <NAME>      Override `notebook` field in YAML frontmatter (defaults to target folder name)
+      --status <STATUS>      Optional `status` field in YAML frontmatter
+      --description <TEXT>   Override auto-extracted `description` field in YAML frontmatter
+      --tag <TAG>            Additional tag(s) for YAML frontmatter (repeatable)
+      --max-tags <COUNT>     Maximum number of auto-extracted content tags [default: 5]
   -v, --verbose              Verbose output (lists ignored duplicate formats, hardware plan, and OCR timings)
   -h, --help                 Print help (use `-h` for summary, `--help` for details)
   -V, --version              Print version information

@@ -1,3 +1,4 @@
+mod frontmatter;
 mod hardware;
 mod pdf_ocr;
 
@@ -11,6 +12,9 @@ use anydoc::Format;
 use clap::Parser;
 use walkdir::WalkDir;
 
+use crate::frontmatter::{
+    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, apply_frontmatter_with_status,
+};
 use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
 use crate::pdf_ocr::{CliOcrMode, convert_pdf_hybrid};
 
@@ -50,11 +54,14 @@ EXAMPLES:
   Display detected hardware, SIMD instruction set, and PP-OCRv6 optimization profile:
     documents_to_md --hw-info
 
-  Convert folder (skip existing .md files, use hybrid OCR for PDFs):
+  Convert folder (with Obsidian YAML frontmatter, skip existing .md files):
     documents_to_md data --skip-existing -o data/md/ -v
 
-  Convert single PDF file with explicit hardware profile:
-    documents_to_md handbook.pdf --hw-profile mac-m5-max-64g -v
+  Convert single PDF file with custom note type and extra tag:
+    documents_to_md handbook.pdf --type Note --tag ai-assistant -v
+
+  Convert without YAML frontmatter:
+    documents_to_md report.docx --no-frontmatter
 
   Dry run (preview selected files and formats without writing to disk):
     documents_to_md ./documents -r --dry-run";
@@ -117,6 +124,38 @@ struct Cli {
     #[arg(long)]
     hw_info: bool,
 
+    /// Disable automatic YAML frontmatter generation (enabled by default)
+    #[arg(long)]
+    no_frontmatter: bool,
+
+    /// Preserve an existing YAML frontmatter block when overwriting a target `.md` file (updates Markdown body only)
+    #[arg(long, conflicts_with = "skip_existing")]
+    preserve_frontmatter: bool,
+
+    /// Note `type` field in generated YAML frontmatter (default: `Reference`)
+    #[arg(long = "type", default_value = DEFAULT_NOTE_TYPE, value_name = "TYPE")]
+    note_type: String,
+
+    /// Override `notebook` field in YAML frontmatter (defaults to target folder name)
+    #[arg(long, value_name = "NAME")]
+    notebook: Option<String>,
+
+    /// Optional `status` field in YAML frontmatter (e.g. `active`, `deprecated`)
+    #[arg(long, default_value = "", value_name = "STATUS")]
+    status: String,
+
+    /// Override auto-extracted `description` field in YAML frontmatter
+    #[arg(long, value_name = "TEXT")]
+    description: Option<String>,
+
+    /// Additional tag(s) for YAML frontmatter (repeatable; combined with auto-extracted content keywords)
+    #[arg(long = "tag", action = clap::ArgAction::Append, value_name = "TAG")]
+    tags: Vec<String>,
+
+    /// Maximum number of auto-extracted content tags in YAML frontmatter
+    #[arg(long, default_value_t = DEFAULT_MAX_TAGS, value_name = "COUNT")]
+    max_tags: usize,
+
     /// Verbose output (lists ignored lower-priority formats, hardware profile details, and OCR statistics)
     #[arg(short, long)]
     verbose: bool,
@@ -128,6 +167,21 @@ struct Cli {
     /// Display program, anydoc, and pdf-inspector versions
     #[arg(short = 'V', long = "version", action = clap::ArgAction::Version)]
     version: Option<bool>,
+}
+
+impl Cli {
+    fn frontmatter_options(&self) -> FrontmatterOptions {
+        FrontmatterOptions {
+            enabled: !self.no_frontmatter,
+            preserve_existing: self.preserve_frontmatter,
+            note_type: self.note_type.clone(),
+            notebook: self.notebook.clone(),
+            status: self.status.clone(),
+            description: self.description.clone(),
+            extra_tags: self.tags.clone(),
+            max_tags: self.max_tags,
+        }
+    }
 }
 
 /// Returns the quality priority score for a supported file extension (case-insensitive).
@@ -369,6 +423,8 @@ fn convert_single_file(
         );
     }
 
+    let fm_options = cli.frontmatter_options();
+
     if cli.stdout {
         if cli.dry_run {
             println!(
@@ -377,8 +433,14 @@ fn convert_single_file(
             );
             return Ok(());
         }
-        let markdown = convert_document_to_markdown(input_file, cli, plan)?;
-        print!("{markdown}");
+        let raw_markdown = convert_document_to_markdown(input_file, cli, plan)?;
+        let (markdown, _) = apply_frontmatter_with_status(raw_markdown, input_file, None, &fm_options);
+        use std::io::Write;
+        if let Err(err) = std::io::stdout().write_all(markdown.as_bytes())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err).context("Could not write Markdown to stdout");
+        }
         return Ok(());
     }
 
@@ -417,7 +479,16 @@ fn convert_single_file(
         return Ok(());
     }
 
-    let markdown = convert_document_to_markdown(input_file, cli, plan)?;
+    let raw_markdown = convert_document_to_markdown(input_file, cli, plan)?;
+    let (markdown, preserved_fm) =
+        apply_frontmatter_with_status(raw_markdown, input_file, Some(&output_path), &fm_options);
+
+    if cli.verbose && preserved_fm {
+        println!(
+            "Info: Preserved existing YAML frontmatter in {}",
+            output_path.display()
+        );
+    }
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -471,6 +542,7 @@ fn convert_directory(
         return Ok(true);
     }
 
+    let fm_options = cli.frontmatter_options();
     let mut converted_count = 0usize;
     let mut skipped_duplicates_count = 0usize;
     let mut skipped_existing_count = 0usize;
@@ -571,6 +643,15 @@ fn convert_directory(
                 error_count += 1;
                 continue;
             }
+        }
+
+        let (markdown, preserved_fm) =
+            apply_frontmatter_with_status(markdown, source_path, Some(&output_path), &fm_options);
+        if cli.verbose && preserved_fm {
+            println!(
+                "Info: Preserved existing YAML frontmatter in {}",
+                output_path.display()
+            );
         }
 
         if let Err(err) = fs::write(&output_path, markdown) {
@@ -749,6 +830,14 @@ mod tests {
             ocr_offline: true,
             hw_profile: HardwareProfilePreset::Auto,
             hw_info: false,
+            no_frontmatter: false,
+            preserve_frontmatter: false,
+            note_type: DEFAULT_NOTE_TYPE.to_string(),
+            notebook: None,
+            status: String::new(),
+            description: None,
+            tags: Vec::new(),
+            max_tags: DEFAULT_MAX_TAGS,
             verbose: true,
             help: None,
             version: None,
@@ -761,6 +850,12 @@ mod tests {
         let md_path = temp_dir.join("table.md");
         assert!(md_path.exists());
         let md_content = fs::read_to_string(&md_path)?;
+        assert!(md_content.starts_with("---\ntype: Reference\n"));
+        assert!(md_content.contains("title: \"table\"\n"));
+        assert!(md_content.contains("source: \"table.csv\"\n"));
+        assert!(md_content.contains(
+            "modification date: <% tp.file.last_modified_date(\"YYYY-MM-DD HH:mm:ss\") %>\n"
+        ));
         assert!(md_content.contains("Alice"));
         assert!(md_content.contains("Engineer"));
 
@@ -798,5 +893,20 @@ mod tests {
         let cli_with_input = Cli::try_parse_from(["documents_to_md", "data", "--hw-info"]).unwrap();
         assert!(cli_with_input.hw_info);
         assert_eq!(cli_with_input.input, Some(PathBuf::from("data")));
+
+        let cli_preserve =
+            Cli::try_parse_from(["documents_to_md", "data", "--preserve-frontmatter"]).unwrap();
+        assert!(cli_preserve.preserve_frontmatter);
+
+        // --preserve-frontmatter conflicts with --skip-existing
+        assert!(
+            Cli::try_parse_from([
+                "documents_to_md",
+                "data",
+                "--preserve-frontmatter",
+                "--skip-existing"
+            ])
+            .is_err()
+        );
     }
 }

@@ -15,6 +15,7 @@ Ein schnelles, hardware-adaptives Rust CLI-Programm für **macOS** und **Linux**
   1. `PDFium` (falls `libpdfium.dylib` / `libpdfium.so` vorhanden ist)
   2. **macOS Native `CoreGraphics` / `Quartz2D`** (`CGPDFDocument` + `CGBitmapContext` + **ARM64 NEON SIMD** RGBA→RGB-Konvertierung – funktioniert auf jedem Mac sofort ohne Zusatz-Bibliotheken!)
   3. **Pure-Rust `lopdf` XObject-Extractor** (extrahiert eingebettete Rasterbilder direkt in Rust)
+- **Automatisches Obsidian-YAML-Frontmatter:** Erzeugt standardmäßig für jede konvertierte Markdown-Datei ein strukturiertes YAML-Frontmatter (nach `entity.md`-Schema) inkl. relativem `source`-Pfad auf die konvertierte Originaldatei, Zielordner als `notebook`, `creation date`, Templater-`modification date` sowie automatischer Offline-Extraktion von `description` und bis zu 5 inhaltlichen `tags` (aus eingebetteten PDF-/OOXML-/ODF-/EPUB-Metadaten und gewichteter Markdown-Analyse). Abschaltbar über `--no-frontmatter`.
 - **Hardware-Adaptive Optimierung & SIMD:**
   Erkennt beim Start automatisch CPU-Architektur, Kernanzahl, **SIMD-Befehlssatz** (`ARM64 NEON`, `x86_64 AVX-512`, `AVX2+FMA`, `SSE4.1`), System-RAM sowie GPU/VRAM und passt Worker-Parallelität, ONNX Execution Provider (`CoreML`, `CUDA`, `OpenVINO`, `Level-3 SIMD CPU`), Batch-Größen und Render-DPI automatisch an.
 
@@ -83,6 +84,14 @@ Options:
       --hw-profile <PROFIL>  Hardware-Profil für SIMD / Threading / GPU-Optimierung [default: auto]
                              [possible values: auto, intel-6c-64g-8vram, mac-m1-32g, mac-m5-max-64g, cpu-simd]
       --hw-info              Erkannte Computer-Hardware (CPU, SIMD, RAM, GPU/VRAM) und Optimierungsparameter anzeigen
+      --no-frontmatter       Automatische YAML-Frontmatter-Erzeugung deaktivieren (standardmäßig aktiv)
+      --preserve-frontmatter Bestehendes YAML-Frontmatter beim Überschreiben vorhandener `.md`-Dateien erhalten (aktualisiert nur den Inhalt)
+      --type <TYPE>          Feld `type` im YAML-Frontmatter [Standard: Reference]
+      --notebook <NAME>      Feld `notebook` im YAML-Frontmatter überschreiben (Standard: Name des Zielordners)
+      --status <STATUS>      Optionales Feld `status` im YAML-Frontmatter
+      --description <TEXT>   Automatisch extrahierte `description` im YAML-Frontmatter überschreiben
+      --tag <TAG>            Zusätzliche(n) Tag(s) für das YAML-Frontmatter (mehrfach nutzbar)
+      --max-tags <ANZAHL>    Maximale Anzahl automatisch extrahierter Inhalts-Tags [Standard: 5]
   -v, --verbose              Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
   -h, --help                 Hilfe anzeigen (Kurzübersicht mit `-h`, ausführliche Hilfe mit `--help`)
   -V, --version              Programm-, anydoc- und pdf-inspector-Version anzeigen
