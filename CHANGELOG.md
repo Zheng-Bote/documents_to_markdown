@@ -5,16 +5,23 @@ All notable changes to `documents_to_md` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-01
 
 ### Added
-- Optional, opt-in local Ollama enrichment (`src/ollama.rs`, `--ollama-model`, `--ollama-url` / `OLLAMA_HOST`, `--ollama-timeout`, plus `[ollama]` section in `config.toml`): sends a bounded title/headings/prose excerpt via Ollama's structured JSON schema format for semantic one-sentence `description` and content `tags`, with automatic warning and fallback to offline pure-Rust heuristics when unreachable or invalid (#10).
-- Persistent TOML configuration file support (`src/config.rs`, zero extra dependencies): auto-discovers `~/.config/documents_to_md/config.toml` (or platform config dir) and `./.documents_to_md.toml`, supports `--config <PATH>` and `--no-config`, resolves relative paths against the config file directory (including `~/` expansion), and enforces strict precedence (`CLI > env > local config > user config > defaults`) (#8).
-- Enhanced macOS `DocumentsToMd.app` Finder launcher (`assets/macos-launcher.sh`) with interactive selection for single file vs. folder, conversion mode (`--skip-existing` vs. `--preserve-frontmatter`), optional recursive subfolder scanning (`-r`), safe AppleScript dialog argument passing, and clean cancel handling (#9).
-- Added custom multi-resolution Retina macOS application icon (`assets/DocumentsToMd.icns`) registered via `CFBundleIconFile` in `DocumentsToMd.app/Contents/Info.plist` (#9).
+- **Optional Local Ollama Enrichment (#10)**:
+  - Opt-in `src/ollama.rs` client (`--ollama-model`, `--ollama-url` / `OLLAMA_HOST`, `--ollama-timeout`, plus `[ollama]` section in `config.toml`).
+  - Sends a bounded title/headings/prose excerpt via Ollama's structured JSON schema format for semantic one-sentence `description` and content `tags`, with automatic warning and fallback to offline pure-Rust heuristics when unreachable or invalid.
+  - Default runs without `--ollama-model` remain 100% offline with zero network calls.
+- **Persistent TOML Configuration Files (#8)**:
+  - Zero-dependency pure-Rust TOML config loader (`src/config.rs`) auto-discovering `~/.config/documents_to_md/config.toml` (or platform config dir) and `./.documents_to_md.toml`.
+  - Added `--config <PATH>` and `--no-config` CLI options, relative path resolution against the config directory (including `~/` expansion), and strict precedence (`CLI > env > local config > user config > defaults`).
+- **Enhanced macOS Application Bundle (`DocumentsToMd.app`) (#9)**:
+  - Dedicated Finder launcher (`assets/macos-launcher.sh`) with interactive selection for single file vs. folder, conversion mode (`--skip-existing` vs. `--preserve-frontmatter`), optional recursive subfolder scanning (`-r`), safe AppleScript dialog passing, and clean cancel handling.
+  - Custom multi-resolution Retina macOS application icon (`assets/DocumentsToMd.icns`) registered via `CFBundleIconFile` in `Info.plist`.
 
 ### Changed
 - Updated `Makefile` target `macos-dmg` to use `diskutil image create from --volumeName ... --format UDZO` on modern macOS (eliminating `hdiutil create` deprecation warnings) with automatic fallback to `hdiutil create` on older macOS releases (#7).
+- Updated `README.md`, `README_de.md`, and `NOTICE` for v0.4.0.
 
 ## [0.3.0] - 2026-12-01
 

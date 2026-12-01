@@ -62,3 +62,38 @@ Licensed under the Apache License, Version 2.0 or MIT License.
 serde & serde_json
 Copyright (c) Erick Tryzelaar, David Tolnay, and serde Contributors (https://github.com/serde-rs/serde)
 Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+clap
+Copyright (c) Kevin B. Knapp and clap Contributors (https://github.com/clap-rs/clap)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+anyhow
+Copyright (c) David Tolnay (https://github.com/dtolnay/anyhow)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+image
+Copyright (c) The image-rs Developers (https://github.com/image-rs/image)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+rayon
+Copyright (c) Niko Matsakis, Josh Stone, and rayon Contributors (https://github.com/rayon-rs/rayon)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+sysinfo
+Copyright (c) Guillaume Gomez and sysinfo Contributors (https://github.com/GuillaumeGomez/sysinfo)
+Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+walkdir
+Copyright (c) Andrew Gallant (https://github.com/BurntSushi/walkdir)
+Licensed under the Unlicense or MIT License.
+
+-------------------------------------------------------------------------------
+dirs
+Copyright (c) Simon Ochsenreither and dirs Contributors (https://github.com/dirs-dev/dirs-rs)
+Licensed under the Apache License, Version 2.0 or MIT License.

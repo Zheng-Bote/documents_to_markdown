@@ -15,7 +15,8 @@ Ein schnelles, hardware-adaptives Rust CLI-Programm für **macOS** und **Linux**
   1. `PDFium` (falls `libpdfium.dylib` / `libpdfium.so` vorhanden ist)
   2. **macOS Native `CoreGraphics` / `Quartz2D`** (`CGPDFDocument` + `CGBitmapContext` + **ARM64 NEON SIMD** RGBA→RGB-Konvertierung – funktioniert auf jedem Mac sofort ohne Zusatz-Bibliotheken!)
   3. **Pure-Rust `lopdf` XObject-Extractor** (extrahiert eingebettete Rasterbilder direkt in Rust)
-- **Automatisches Obsidian-YAML-Frontmatter:** Erzeugt standardmäßig für jede konvertierte Markdown-Datei ein strukturiertes YAML-Frontmatter (nach `entity.md`-Schema) inkl. relativem `source`-Pfad auf die konvertierte Originaldatei, Zielordner als `notebook`, `creation date`, Templater-`modification date` sowie automatischer Offline-Extraktion von `description` und bis zu 5 inhaltlichen `tags` (aus eingebetteten PDF-/OOXML-/ODF-/EPUB-Metadaten sowie gewichteter Markdown-Keyword- und Bigramm-Analyse, z. B. `local-ai`, `search-engine`, `vector-database`). Abschaltbar über `--no-frontmatter`.
+- **Automatisches Obsidian-YAML-Frontmatter & eigene Templates:** Erzeugt standardmäßig für jede konvertierte Markdown-Datei ein strukturiertes YAML-Frontmatter (nach [`templates/entity.md`](templates/entity.md)) inkl. konfigurierbarem `source`-Link (`relative`, `wikilink`, `file-uri`, `absolute`), Zielordner als `notebook`, `creation date`, Templater-`modification date`, sicherer Re-Konvertierung (`--preserve-frontmatter`) sowie Offline-Extraktion von `description` und bis zu 5 Inhalts-/Bigramm-`tags` (optional mit lokaler Ollama-Anreicherung via `--ollama-model`). Abschaltbar über `--no-frontmatter`.
+- **Persistente TOML-Konfiguration & native macOS-App:** Unterstützt `~/.config/documents_to_md/config.toml` und `./.documents_to_md.toml` (`--config` / `--no-config`) sowie eine eigenständige macOS-App `DocumentsToMd.app` (mit Retina-Icon, interaktiven Finder-Dialogen und Drag-and-Drop-`.dmg`).
 - **Hardware-Adaptive Optimierung & SIMD:**
   Erkennt beim Start automatisch CPU-Architektur, Kernanzahl, **SIMD-Befehlssatz** (`ARM64 NEON`, `x86_64 AVX-512`, `AVX2+FMA`, `SSE4.1`), System-RAM sowie GPU/VRAM und passt Worker-Parallelität, ONNX Execution Provider (`CoreML`, `CUDA`, `OpenVINO`, `Level-3 SIMD CPU`), Batch-Größen und Render-DPI automatisch an.
 
@@ -196,4 +197,10 @@ Options:
 
 # 6. Konvertierung ohne YAML-Frontmatter
 ./target/release/documents_to_md report.docx --no-frontmatter
+
+# 7. Mit expliziter TOML-Konfigurationsdatei konvertieren
+./target/release/documents_to_md ./vault/docs --config ~/.config/documents_to_md/config.toml
+
+# 8. Description & Tags optional per lokalem Ollama-Modell anreichern (Opt-in)
+./target/release/documents_to_md handbook.pdf --ollama-model qwen2.5:7b
 ```
