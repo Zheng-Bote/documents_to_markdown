@@ -17,9 +17,239 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::frontmatter::SourceFormat;
+use crate::frontmatter::{SourceFormat, UpdateFrontmatterMode};
 use crate::hardware::HardwareProfilePreset;
 use crate::pdf_ocr::CliOcrMode;
+
+/// Environment variable overrides (`DOCUMENTS_TO_MD_*`, plus `OLLAMA_HOST`).
+/// Takes precedence over TOML configuration files and is overridden by explicit CLI flags.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EnvOverrides {
+    pub input: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub recursive: Option<bool>,
+    pub stdout: Option<bool>,
+    pub skip_existing: Option<bool>,
+    pub dry_run: Option<bool>,
+    pub ocr: Option<CliOcrMode>,
+    pub ocr_dpi: Option<f32>,
+    pub ocr_offline: Option<bool>,
+    pub hw_profile: Option<HardwareProfilePreset>,
+    pub hw_info: Option<bool>,
+    pub config: Option<PathBuf>,
+    pub no_config: Option<bool>,
+    pub no_frontmatter: Option<bool>,
+    pub preserve_frontmatter: Option<bool>,
+    pub update_frontmatter: Option<UpdateFrontmatterMode>,
+    pub source_dir: Option<PathBuf>,
+    pub note_type: Option<String>,
+    pub notebook: Option<String>,
+    pub status: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub max_tags: Option<usize>,
+    pub source_format: Option<SourceFormat>,
+    pub vault_root: Option<PathBuf>,
+    pub frontmatter_template: Option<PathBuf>,
+    pub ollama_model: Option<String>,
+    pub ollama_url: Option<String>,
+    pub ollama_timeout: Option<u64>,
+    pub verbose: Option<bool>,
+}
+
+impl EnvOverrides {
+    /// Reads all supported `DOCUMENTS_TO_MD_*` (and `OLLAMA_HOST`) environment variables
+    /// from the current process environment.
+    pub fn from_process_env() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Parses environment variable overrides using a custom lookup closure (enabling
+    /// deterministic, parallel-safe unit tests without mutating process-global env).
+    pub fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get = |key: &str| -> Option<String> {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        let get_bool = |key: &str| -> Result<Option<bool>> {
+            match get(key) {
+                Some(v) => Ok(Some(parse_env_bool(&v).with_context(|| {
+                    format!("Invalid environment variable {key}=`{v}`")
+                })?)),
+                None => Ok(None),
+            }
+        };
+
+        let get_path = |key: &str| -> Option<PathBuf> { get(key).map(|v| expand_home_path(&v)) };
+
+        let ocr = match get("DOCUMENTS_TO_MD_OCR") {
+            Some(v) => Some(parse_ocr_mode(&v).with_context(|| {
+                format!("Invalid environment variable DOCUMENTS_TO_MD_OCR=`{v}`")
+            })?),
+            None => None,
+        };
+
+        let ocr_dpi = match get("DOCUMENTS_TO_MD_OCR_DPI") {
+            Some(v) => {
+                let dpi = parse_toml_f32(&v).with_context(|| {
+                    format!("Invalid environment variable DOCUMENTS_TO_MD_OCR_DPI=`{v}`")
+                })?;
+                if dpi <= 0.0 || !dpi.is_finite() {
+                    bail!("Invalid environment variable DOCUMENTS_TO_MD_OCR_DPI=`{v}`: must be a positive number");
+                }
+                Some(dpi)
+            }
+            None => None,
+        };
+
+        let hw_profile = match get("DOCUMENTS_TO_MD_HW_PROFILE") {
+            Some(v) => Some(parse_hw_profile(&v).with_context(|| {
+                format!("Invalid environment variable DOCUMENTS_TO_MD_HW_PROFILE=`{v}`")
+            })?),
+            None => None,
+        };
+
+        let update_frontmatter = match get("DOCUMENTS_TO_MD_UPDATE_FRONTMATTER") {
+            Some(v) => Some(parse_update_frontmatter_mode(&v).with_context(|| {
+                format!("Invalid environment variable DOCUMENTS_TO_MD_UPDATE_FRONTMATTER=`{v}`")
+            })?),
+            None => None,
+        };
+
+        let tags = get("DOCUMENTS_TO_MD_TAGS")
+            .or_else(|| get("DOCUMENTS_TO_MD_TAG"))
+            .map(|v| {
+                v.split([',', ';'])
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        let max_tags = match get("DOCUMENTS_TO_MD_MAX_TAGS") {
+            Some(v) => Some(parse_toml_usize(&v).with_context(|| {
+                format!("Invalid environment variable DOCUMENTS_TO_MD_MAX_TAGS=`{v}`")
+            })?),
+            None => None,
+        };
+
+        let source_format = match get("DOCUMENTS_TO_MD_SOURCE_FORMAT") {
+            Some(v) => Some(parse_source_format(&v).with_context(|| {
+                format!("Invalid environment variable DOCUMENTS_TO_MD_SOURCE_FORMAT=`{v}`")
+            })?),
+            None => None,
+        };
+
+        let frontmatter_template =
+            get_path("DOCUMENTS_TO_MD_FRONTMATTER_TEMPLATE").or_else(|| get_path("DOCUMENTS_TO_MD_TEMPLATE"));
+
+        let ollama_url = get("DOCUMENTS_TO_MD_OLLAMA_URL").or_else(|| get("OLLAMA_HOST"));
+
+        let ollama_timeout = match get("DOCUMENTS_TO_MD_OLLAMA_TIMEOUT") {
+            Some(v) => {
+                let secs = parse_toml_usize(&v).with_context(|| {
+                    format!("Invalid environment variable DOCUMENTS_TO_MD_OLLAMA_TIMEOUT=`{v}`")
+                })? as u64;
+                if secs == 0 {
+                    bail!("Invalid environment variable DOCUMENTS_TO_MD_OLLAMA_TIMEOUT=`{v}`: must be >= 1");
+                }
+                Some(secs)
+            }
+            None => None,
+        };
+
+        let env = Self {
+            input: get_path("DOCUMENTS_TO_MD_INPUT"),
+            output: get_path("DOCUMENTS_TO_MD_OUTPUT"),
+            recursive: get_bool("DOCUMENTS_TO_MD_RECURSIVE")?,
+            stdout: get_bool("DOCUMENTS_TO_MD_STDOUT")?,
+            skip_existing: get_bool("DOCUMENTS_TO_MD_SKIP_EXISTING")?,
+            dry_run: get_bool("DOCUMENTS_TO_MD_DRY_RUN")?,
+            ocr,
+            ocr_dpi,
+            ocr_offline: get_bool("DOCUMENTS_TO_MD_OCR_OFFLINE")?,
+            hw_profile,
+            hw_info: get_bool("DOCUMENTS_TO_MD_HW_INFO")?,
+            config: get_path("DOCUMENTS_TO_MD_CONFIG"),
+            no_config: get_bool("DOCUMENTS_TO_MD_NO_CONFIG")?,
+            no_frontmatter: get_bool("DOCUMENTS_TO_MD_NO_FRONTMATTER")?,
+            preserve_frontmatter: get_bool("DOCUMENTS_TO_MD_PRESERVE_FRONTMATTER")?,
+            update_frontmatter,
+            source_dir: get_path("DOCUMENTS_TO_MD_SOURCE_DIR"),
+            note_type: get("DOCUMENTS_TO_MD_TYPE"),
+            notebook: get("DOCUMENTS_TO_MD_NOTEBOOK"),
+            status: get("DOCUMENTS_TO_MD_STATUS"),
+            description: get("DOCUMENTS_TO_MD_DESCRIPTION"),
+            tags,
+            max_tags,
+            source_format,
+            vault_root: get_path("DOCUMENTS_TO_MD_VAULT_ROOT"),
+            frontmatter_template,
+            ollama_model: get("DOCUMENTS_TO_MD_OLLAMA_MODEL"),
+            ollama_url,
+            ollama_timeout,
+            verbose: get_bool("DOCUMENTS_TO_MD_VERBOSE")?,
+        };
+
+        // Fail fast on directly contradictory environment variable pairs
+        if env.config.is_some() && env.no_config == Some(true) {
+            bail!("Conflicting environment variables: DOCUMENTS_TO_MD_CONFIG and DOCUMENTS_TO_MD_NO_CONFIG=true cannot both be set");
+        }
+        if env.output.is_some() && env.stdout == Some(true) {
+            bail!("Conflicting environment variables: DOCUMENTS_TO_MD_OUTPUT and DOCUMENTS_TO_MD_STDOUT=true cannot both be set");
+        }
+        if env.skip_existing == Some(true) && env.preserve_frontmatter == Some(true) {
+            bail!("Conflicting environment variables: DOCUMENTS_TO_MD_SKIP_EXISTING=true and DOCUMENTS_TO_MD_PRESERVE_FRONTMATTER=true cannot both be set");
+        }
+        if env.update_frontmatter.is_some() {
+            for (flag, name) in [
+                (env.no_frontmatter, "DOCUMENTS_TO_MD_NO_FRONTMATTER"),
+                (env.preserve_frontmatter, "DOCUMENTS_TO_MD_PRESERVE_FRONTMATTER"),
+                (env.skip_existing, "DOCUMENTS_TO_MD_SKIP_EXISTING"),
+                (env.stdout, "DOCUMENTS_TO_MD_STDOUT"),
+            ] {
+                if flag == Some(true) {
+                    bail!(
+                        "Conflicting environment variables: DOCUMENTS_TO_MD_UPDATE_FRONTMATTER cannot be combined with {name}=true"
+                    );
+                }
+            }
+        }
+
+        Ok(env)
+    }
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(stripped);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn parse_env_bool(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("expected boolean (true/false, 1/0, yes/no, on/off), found `{other}`"),
+    }
+}
+
+fn parse_update_frontmatter_mode(raw: &str) -> Result<UpdateFrontmatterMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "missing" => Ok(UpdateFrontmatterMode::Missing),
+        "fill-empty" | "fill_empty" => Ok(UpdateFrontmatterMode::FillEmpty),
+        other => bail!("invalid update_frontmatter mode `{other}` (expected: missing, fill-empty)"),
+    }
+}
 
 /// Parsed configuration settings from one or more merged TOML config files.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -765,5 +995,115 @@ type = "ADR"
         )?;
         assert_eq!(cfg.description.as_deref(), Some("Overview #1: Architecture"));
         Ok(())
+    }
+
+    #[test]
+    fn test_env_overrides_all_parameters_and_aliases() -> Result<()> {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("DOCUMENTS_TO_MD_INPUT", "docs");
+        vars.insert("DOCUMENTS_TO_MD_OUTPUT", "out/md");
+        vars.insert("DOCUMENTS_TO_MD_RECURSIVE", "yes");
+        vars.insert("DOCUMENTS_TO_MD_SKIP_EXISTING", "1");
+        vars.insert("DOCUMENTS_TO_MD_DRY_RUN", "on");
+        vars.insert("DOCUMENTS_TO_MD_OCR", "force");
+        vars.insert("DOCUMENTS_TO_MD_OCR_DPI", "180");
+        vars.insert("DOCUMENTS_TO_MD_OCR_OFFLINE", "true");
+        vars.insert("DOCUMENTS_TO_MD_HW_PROFILE", "mac-m1-32g");
+        vars.insert("DOCUMENTS_TO_MD_HW_INFO", "false");
+        vars.insert("DOCUMENTS_TO_MD_CONFIG", "/tmp/dtm.toml");
+        vars.insert("DOCUMENTS_TO_MD_NO_FRONTMATTER", "0");
+        vars.insert("DOCUMENTS_TO_MD_SOURCE_DIR", "originals");
+        vars.insert("DOCUMENTS_TO_MD_TYPE", "Note");
+        vars.insert("DOCUMENTS_TO_MD_NOTEBOOK", "inbox");
+        vars.insert("DOCUMENTS_TO_MD_STATUS", "active");
+        vars.insert("DOCUMENTS_TO_MD_DESCRIPTION", "Env summary.");
+        vars.insert("DOCUMENTS_TO_MD_TAGS", "rust, local-ai; obsidian");
+        vars.insert("DOCUMENTS_TO_MD_MAX_TAGS", "7");
+        vars.insert("DOCUMENTS_TO_MD_SOURCE_FORMAT", "wikilink");
+        vars.insert("DOCUMENTS_TO_MD_VAULT_ROOT", "/tmp/vault");
+        vars.insert("DOCUMENTS_TO_MD_TEMPLATE", "templates/entity.md");
+        vars.insert("DOCUMENTS_TO_MD_OLLAMA_MODEL", "qwen2.5:7b");
+        vars.insert("OLLAMA_HOST", "127.0.0.1:11434");
+        vars.insert("DOCUMENTS_TO_MD_OLLAMA_TIMEOUT", "45");
+        vars.insert("DOCUMENTS_TO_MD_VERBOSE", "true");
+
+        let env = EnvOverrides::from_lookup(|k| vars.get(k).map(|s| s.to_string()))?;
+        assert_eq!(env.input, Some(PathBuf::from("docs")));
+        assert_eq!(env.output, Some(PathBuf::from("out/md")));
+        assert_eq!(env.recursive, Some(true));
+        assert_eq!(env.skip_existing, Some(true));
+        assert_eq!(env.dry_run, Some(true));
+        assert_eq!(env.ocr, Some(CliOcrMode::Force));
+        assert_eq!(env.ocr_dpi, Some(180.0));
+        assert_eq!(env.ocr_offline, Some(true));
+        assert_eq!(env.hw_profile, Some(HardwareProfilePreset::MacM1_32g));
+        assert_eq!(env.hw_info, Some(false));
+        assert_eq!(env.config, Some(PathBuf::from("/tmp/dtm.toml")));
+        assert_eq!(env.no_frontmatter, Some(false));
+        assert_eq!(env.source_dir, Some(PathBuf::from("originals")));
+        assert_eq!(env.note_type.as_deref(), Some("Note"));
+        assert_eq!(env.notebook.as_deref(), Some("inbox"));
+        assert_eq!(env.status.as_deref(), Some("active"));
+        assert_eq!(env.description.as_deref(), Some("Env summary."));
+        assert_eq!(
+            env.tags.as_deref(),
+            Some(
+                &[
+                    "rust".to_string(),
+                    "local-ai".to_string(),
+                    "obsidian".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(env.max_tags, Some(7));
+        assert_eq!(env.source_format, Some(SourceFormat::Wikilink));
+        assert_eq!(env.vault_root, Some(PathBuf::from("/tmp/vault")));
+        assert_eq!(
+            env.frontmatter_template,
+            Some(PathBuf::from("templates/entity.md"))
+        );
+        assert_eq!(env.ollama_model.as_deref(), Some("qwen2.5:7b"));
+        assert_eq!(env.ollama_url.as_deref(), Some("127.0.0.1:11434"));
+        assert_eq!(env.ollama_timeout, Some(45));
+        assert_eq!(env.verbose, Some(true));
+
+        // Primary env vars take priority over legacy aliases
+        vars.insert("DOCUMENTS_TO_MD_FRONTMATTER_TEMPLATE", "custom.md");
+        vars.insert("DOCUMENTS_TO_MD_OLLAMA_URL", "http://localhost:9999");
+        let env2 = EnvOverrides::from_lookup(|k| vars.get(k).map(|s| s.to_string()))?;
+        assert_eq!(env2.frontmatter_template, Some(PathBuf::from("custom.md")));
+        assert_eq!(env2.ollama_url.as_deref(), Some("http://localhost:9999"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_env_overrides_invalid_values_and_conflicts_fail_fast() {
+        let lookup_one = |k: &'static str, v: &'static str| {
+            EnvOverrides::from_lookup(move |key| {
+                if key == k { Some(v.to_string()) } else { None }
+            })
+        };
+
+        assert!(lookup_one("DOCUMENTS_TO_MD_RECURSIVE", "maybe").is_err());
+        assert!(lookup_one("DOCUMENTS_TO_MD_OCR", "magic").is_err());
+        assert!(lookup_one("DOCUMENTS_TO_MD_OCR_DPI", "-10").is_err());
+        assert!(lookup_one("DOCUMENTS_TO_MD_MAX_TAGS", "abc").is_err());
+        assert!(lookup_one("DOCUMENTS_TO_MD_OLLAMA_TIMEOUT", "0").is_err());
+        assert!(lookup_one("DOCUMENTS_TO_MD_UPDATE_FRONTMATTER", "overwrite").is_err());
+
+        // Empty string is treated as unset
+        assert_eq!(
+            lookup_one("DOCUMENTS_TO_MD_OCR", "").unwrap(),
+            EnvOverrides::default()
+        );
+
+        // Contradictory env pair fails fast
+        let err = EnvOverrides::from_lookup(|key| match key {
+            "DOCUMENTS_TO_MD_SKIP_EXISTING" => Some("true".to_string()),
+            "DOCUMENTS_TO_MD_PRESERVE_FRONTMATTER" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Conflicting environment variables"));
     }
 }

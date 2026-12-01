@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Full Environment Variable Support (`DOCUMENTS_TO_MD_*`) (#18)**:
+  - Every CLI parameter can now be configured via its corresponding `DOCUMENTS_TO_MD_<PARAM>` environment variable (preserving backwards compatibility with `DOCUMENTS_TO_MD_TEMPLATE` and `OLLAMA_HOST`).
+  - Enforces strict configuration precedence (`CLI > ENV > local .documents_to_md.toml > user config.toml > defaults`), supports `~/` path expansion and flexible booleans (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`), and fails fast on invalid values or contradictory environment pairs.
 - **Direct Markdown Frontmatter Backfill (`--update-frontmatter <missing|fill-empty>` & `--source-dir <DIR>`) (#16)**:
   - `missing`: Prepends YAML frontmatter only to existing `.md` files lacking a frontmatter block without re-converting source documents.
   - `fill-empty`: Adds missing frontmatter, appends missing schema/template keys, and fills only empty values (`""`, `[]`, blank) while preserving all non-empty curated fields, comments, multi-line lists, and custom keys verbatim.

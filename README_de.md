@@ -210,4 +210,46 @@ Options:
 
 # 9. Fehlendes oder leeres Frontmatter direkt in bestehenden .md-Dateien nachpflegen
 ./target/release/documents_to_md ./vault/notes -r --update-frontmatter fill-empty --source-dir ./originals --dry-run
+
+# 10. Vollständig über Umgebungsvariablen ausführen (ohne CLI-Flags)
+DOCUMENTS_TO_MD_INPUT=./vault/docs DOCUMENTS_TO_MD_RECURSIVE=true \
+  DOCUMENTS_TO_MD_SOURCE_FORMAT=wikilink DOCUMENTS_TO_MD_VAULT_ROOT=./vault \
+  ./target/release/documents_to_md
 ```
+
+### Umgebungsvariablen
+
+Jeder CLI-Parameter kann auch über Umgebungsvariablen gesetzt werden (Priorität: **`CLI > ENV > lokale .documents_to_md.toml > User-config.toml > Standardwerte`**). Boolesche Variablen akzeptieren `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; leere Zeichenketten gelten als nicht gesetzt.
+
+| CLI-Parameter | Umgebungsvariable | Alias / Hinweise |
+| :--- | :--- | :--- |
+| `[EINGABE]` | `DOCUMENTS_TO_MD_INPUT` | Eingabedatei oder Quell-Ordner |
+| `-o, --output` | `DOCUMENTS_TO_MD_OUTPUT` | Unterstützt `~/`-Expansion |
+| `-r, --recursive` | `DOCUMENTS_TO_MD_RECURSIVE` | Boolean |
+| `--stdout` | `DOCUMENTS_TO_MD_STDOUT` | Boolean |
+| `--skip-existing` | `DOCUMENTS_TO_MD_SKIP_EXISTING` | Boolean |
+| `--dry-run` | `DOCUMENTS_TO_MD_DRY_RUN` | Boolean |
+| `--ocr` | `DOCUMENTS_TO_MD_OCR` | `auto`, `force`, `off` |
+| `--ocr-dpi` | `DOCUMENTS_TO_MD_OCR_DPI` | Positive Zahl (z. B. `150`, `180`) |
+| `--ocr-offline` | `DOCUMENTS_TO_MD_OCR_OFFLINE` | Boolean |
+| `--hw-profile` | `DOCUMENTS_TO_MD_HW_PROFILE` | `auto`, `intel-6c-64g-8vram`, `mac-m1-32g`, `mac-m5-max-64g`, `cpu-simd` |
+| `--hw-info` | `DOCUMENTS_TO_MD_HW_INFO` | Boolean |
+| `--config` | `DOCUMENTS_TO_MD_CONFIG` | Expliziter TOML-Konfigurationspfad |
+| `--no-config` | `DOCUMENTS_TO_MD_NO_CONFIG` | Boolean |
+| `--no-frontmatter` | `DOCUMENTS_TO_MD_NO_FRONTMATTER` | Boolean |
+| `--preserve-frontmatter` | `DOCUMENTS_TO_MD_PRESERVE_FRONTMATTER` | Boolean |
+| `--update-frontmatter` | `DOCUMENTS_TO_MD_UPDATE_FRONTMATTER` | `missing`, `fill-empty` |
+| `--source-dir` | `DOCUMENTS_TO_MD_SOURCE_DIR` | Ordner mit Originaldateien |
+| `--type` | `DOCUMENTS_TO_MD_TYPE` | Notiz-Typ (z. B. `Reference`, `Note`, `ADR`) |
+| `--notebook` | `DOCUMENTS_TO_MD_NOTEBOOK` | Notebook-Name |
+| `--status` | `DOCUMENTS_TO_MD_STATUS` | Status-Text |
+| `--description` | `DOCUMENTS_TO_MD_DESCRIPTION` | Eigene Beschreibung |
+| `--tag` | `DOCUMENTS_TO_MD_TAGS` | Alias: `DOCUMENTS_TO_MD_TAG` (`,`- oder `;`-getrennt) |
+| `--max-tags` | `DOCUMENTS_TO_MD_MAX_TAGS` | Ganzzahl (`>= 0`) |
+| `--source-format` | `DOCUMENTS_TO_MD_SOURCE_FORMAT` | `relative`, `wikilink`, `file-uri`, `absolute` |
+| `--vault-root` | `DOCUMENTS_TO_MD_VAULT_ROOT` | Obsidian-Vault-Stammverzeichnis |
+| `--frontmatter-template` | `DOCUMENTS_TO_MD_FRONTMATTER_TEMPLATE` | Alias: `DOCUMENTS_TO_MD_TEMPLATE` |
+| `--ollama-model` | `DOCUMENTS_TO_MD_OLLAMA_MODEL` | Opt-in Ollama-Modellname |
+| `--ollama-url` | `DOCUMENTS_TO_MD_OLLAMA_URL` | Fallback: `OLLAMA_HOST` |
+| `--ollama-timeout` | `DOCUMENTS_TO_MD_OLLAMA_TIMEOUT` | Sekunden (`>= 1`) |
+| `-v, --verbose` | `DOCUMENTS_TO_MD_VERBOSE` | Boolean |
