@@ -80,6 +80,7 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 
 - **Offline Metadata & Heuristics:** Reads embedded metadata from PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`), and EPUB (`.opf`), falling back to pure-Rust heuristics (with PDF line-wrap de-hyphenation, DE/EN intro-prefix filtering, and weighted heading/title bigram tag extraction).
 - **Safe Re-Conversion (`--preserve-frontmatter`):** Retains your existing manually curated YAML frontmatter verbatim when updating the converted Markdown body below it.
+- **Direct Frontmatter Backfill (`--update-frontmatter <missing|fill-empty>`):** Add missing frontmatter (`missing`) or backfill missing schema keys & empty values (`fill-empty`) directly on existing `.md` files (single file or recursive folder) without re-converting PDF/Office sources. Automatically links matching original files in the same folder or `--source-dir <DIR>` by format priority.
 - **Flexible `source` Linking (`--source-format`):** Choose between `relative` (default), `wikilink` (optionally vault-relative via `--vault-root`), RFC 3986 percent-encoded `file-uri`, or `absolute`.
 - **Custom Templates (`--frontmatter-template` / `DOCUMENTS_TO_MD_TEMPLATE`):** Copy and customize [`templates/entity.md`](templates/entity.md) to add your own YAML properties; comments and template body text below `---` are stripped automatically.
 - **Persistent TOML Configuration (`--config` / `--no-config`):** Store recurring defaults in `~/.config/documents_to_md/config.toml` (user-wide) and/or `./.documents_to_md.toml` (project-local). Precedence order is `CLI flags > environment variables > local config > user config > built-in defaults`:
@@ -156,6 +157,9 @@ Options:
       --no-config            Ignore all auto-discovered TOML configuration files
       --no-frontmatter       Disable automatic YAML frontmatter generation (enabled by default)
       --preserve-frontmatter Preserve existing YAML frontmatter when overwriting target `.md` files (updates body only)
+      --update-frontmatter <MODE>
+                             Backfill missing frontmatter (`missing`) or missing/empty fields (`fill-empty`) directly in `.md` files
+      --source-dir <DIR>     Optional directory of original source documents for `source` linking during `--update-frontmatter`
       --type <TYPE>          Note `type` field in generated YAML frontmatter [default: Reference]
       --notebook <NAME>      Override `notebook` field in YAML frontmatter (defaults to target folder name)
       --status <STATUS>      Optional `status` field in YAML frontmatter
@@ -206,4 +210,7 @@ Options:
 
 # 9. Enrich frontmatter description & tags using a local Ollama model (opt-in)
 ./target/release/documents_to_md handbook.pdf --ollama-model qwen2.5:7b
+
+# 10. Backfill missing or empty frontmatter in existing .md files without re-converting sources
+./target/release/documents_to_md ./vault/notes -r --update-frontmatter fill-empty --source-dir ./originals --dry-run
 ```

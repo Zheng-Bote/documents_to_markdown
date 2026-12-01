@@ -5,6 +5,15 @@ All notable changes to `documents_to_md` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Direct Markdown Frontmatter Backfill (`--update-frontmatter <missing|fill-empty>` & `--source-dir <DIR>`) (#16)**:
+  - `missing`: Prepends YAML frontmatter only to existing `.md` files lacking a frontmatter block without re-converting source documents.
+  - `fill-empty`: Adds missing frontmatter, appends missing schema/template keys, and fills only empty values (`""`, `[]`, blank) while preserving all non-empty curated fields, comments, multi-line lists, and custom keys verbatim.
+  - Automatically matches original source documents in the same directory or `--source-dir <DIR>` (including mirrored subfolders) using `extension_priority` to populate `source` and read embedded metadata.
+  - Supports `--dry-run`, `-r`, `--frontmatter-template`, `--source-format`, `--vault-root`, `--ollama-model`, and `source_dir` in `config.toml`.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
