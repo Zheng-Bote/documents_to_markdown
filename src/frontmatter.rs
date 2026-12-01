@@ -714,10 +714,12 @@ const MAX_DESCRIPTION_CHARS: usize = 200;
 
 fn clean_metadata_description(raw: &str) -> String {
     let stripped = collapse_whitespace(&strip_html_tags(raw));
-    if stripped.is_empty() || is_boilerplate_text(&stripped) {
+    let normalized = fix_pdf_hyphenation(&stripped);
+    let cleaned = strip_intro_prefixes(&normalized);
+    if cleaned.is_empty() || is_boilerplate_text(cleaned) {
         return String::new();
     }
-    truncate_to_single_sentence(&stripped, MAX_DESCRIPTION_CHARS)
+    truncate_to_single_sentence(cleaned, MAX_DESCRIPTION_CHARS)
 }
 
 /// Extracts a concise single-sentence description from converted Markdown content,
@@ -741,7 +743,9 @@ pub fn extract_description_from_markdown(markdown: &str, title: &str) -> String 
         let joined = lines.join(" ");
         lines.clear();
 
-        let cleaned = clean_markdown_inline(&joined);
+        let inline_cleaned = clean_markdown_inline(&joined);
+        let dehyphenated = fix_pdf_hyphenation(&inline_cleaned);
+        let cleaned = strip_intro_prefixes(&dehyphenated).to_string();
         if cleaned.is_empty() {
             return None;
         }
@@ -1068,6 +1072,260 @@ fn strip_html_tags(input: &str) -> String {
         }
     }
     out
+}
+
+/// Normalizes PDF line-wrap hyphenation artifacts (e.g. `six- figure` -> `six-figure`,
+/// `in- formation` -> `information`, `Verar- beitung` -> `Verarbeitung`) while
+/// preserving intentional already-joined compounds (`production-grade`), spaced dashes
+/// (`foo - bar`), and German/English suspended hyphens (`Ein- und Ausgang`, `short- and long-term`).
+pub fn fix_pdf_hyphenation(input: &str) -> String {
+    // Strip Unicode soft hyphens (including any space left behind from a soft-hyphen line break)
+    let mut soft_cleaned = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{00AD}' {
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+        } else {
+            soft_cleaned.push(ch);
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for word in soft_cleaned.split_whitespace() {
+        if let Some(prev) = out.last_mut()
+            && let Some(merged) = try_merge_hyphenated_pair(prev, word)
+        {
+            *prev = merged;
+            continue;
+        }
+        out.push(word.to_string());
+    }
+    out.join(" ")
+}
+
+fn try_merge_hyphenated_pair(prev: &str, next: &str) -> Option<String> {
+    let left = prev.strip_suffix('-')?;
+    if left.is_empty() {
+        return None;
+    }
+
+    // Must have an alphanumeric character immediately before `-` and an alphabetic character starting `next`.
+    if !left.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    let next_first = next.chars().next()?;
+    if !next_first.is_alphabetic() {
+        return None;
+    }
+
+    // Do NOT merge suspended hyphens (Ergänzungsbindestrich), e.g. "Ein- und Ausgang", "short- and long-term".
+    let right_word: String = next
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    const CONJUNCTIONS: &[&str] = &["and", "or", "to", "nor", "und", "oder", "bzw", "sowie", "wie"];
+    if CONJUNCTIONS.contains(&right_word.as_str()) {
+        return None;
+    }
+
+    // Inspect the last segment of `left` (handles chained compounds like `multi-step-` and leading punctuation like `(six-`).
+    let left_segment = left.rsplit('-').next().unwrap_or(left);
+    let left_core = left_segment.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let left_lower = left_core.to_lowercase();
+
+    let keep_hyphen = should_keep_hyphen(left_core, &left_lower, next_first, &right_word);
+    if keep_hyphen {
+        Some(format!("{left}-{next}"))
+    } else {
+        Some(format!("{left}{next}"))
+    }
+}
+
+fn should_keep_hyphen(left_core: &str, left_lower: &str, next_first: char, right_word: &str) -> bool {
+    // 1. Numeric prefixes (e.g. `64-bit`, `16-Core`, `3D-Druck`)
+    if left_core.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+
+    // 2. All-uppercase acronyms (e.g. `PDF-Dateien`, `AI-powered`, `API-Gateway`, `KI-Assistent`)
+    let alpha_chars: Vec<char> = left_core.chars().filter(|c| c.is_alphabetic()).collect();
+    if alpha_chars.len() >= 2 && alpha_chars.iter().all(|c| c.is_uppercase()) {
+        return true;
+    }
+
+    // 3. Capitalized continuation word (e.g. `Mac-Studio`, `Rust-Compiler`, `KI-System`)
+    if next_first.is_uppercase() {
+        return true;
+    }
+
+    // 4. `multi-` is usually hyphenated except in `multiple` / `multiply` / `multiplication`
+    if left_lower == "multi" {
+        return !matches!(right_word, "ple" | "ples" | "ply" | "plied" | "plication");
+    }
+
+    // 5. Standalone compound modifiers / number words that remain hyphenated when line-wrapped
+    const HYPHENATED_COMPOUND_PREFIXES: &[&str] = &[
+        "built",
+        "client",
+        "cloud",
+        "cross",
+        "data",
+        "double",
+        "edge",
+        "eight",
+        "end",
+        "enterprise",
+        "fine",
+        "first",
+        "five",
+        "four",
+        "free",
+        "full",
+        "half",
+        "hard",
+        "high",
+        "human",
+        "local",
+        "long",
+        "low",
+        "machine",
+        "mid",
+        "mini",
+        "nine",
+        "non",
+        "one",
+        "open",
+        "production",
+        "read",
+        "real",
+        "run",
+        "second",
+        "self",
+        "server",
+        "seven",
+        "short",
+        "single",
+        "six",
+        "step",
+        "ten",
+        "third",
+        "three",
+        "time",
+        "triple",
+        "two",
+        "type",
+        "user",
+        "well",
+        "write",
+        "zero",
+    ];
+    HYPHENATED_COMPOUND_PREFIXES.contains(&left_lower)
+}
+
+/// Strips generic meta lead-in prefixes (DE & EN, e.g. `"About this book."`, `"Über dieses Buch:"`,
+/// `"Preface."`) from the beginning of a candidate description paragraph.
+pub fn strip_intro_prefixes(input: &str) -> &str {
+    const INTRO_PREFIXES: &[&str] = &[
+        "about this book",
+        "about this guide",
+        "about this handbook",
+        "about this manual",
+        "about this document",
+        "about this article",
+        "about this paper",
+        "about this report",
+        "about this specification",
+        "about the book",
+        "about the guide",
+        "about the document",
+        "welcome to this book",
+        "welcome to this guide",
+        "welcome to this handbook",
+        "executive summary",
+        "introduction",
+        "preface",
+        "foreword",
+        "overview",
+        "abstract",
+        "summary",
+        "tl;dr",
+        "tldr",
+        "über dieses buch",
+        "über diesen leitfaden",
+        "über dieses handbuch",
+        "über dieses dokument",
+        "über diesen artikel",
+        "über diesen bericht",
+        "über das buch",
+        "über das dokument",
+        "willkommen zu diesem buch",
+        "willkommen zu diesem handbuch",
+        "zusammenfassung",
+        "kurzfassung",
+        "einleitung",
+        "einführung",
+        "überblick",
+        "vorwort",
+        "hinweis",
+    ];
+
+    let mut current = input.trim();
+    loop {
+        let mut stripped_any = false;
+        for prefix in INTRO_PREFIXES {
+            if let Some(rest) = strip_prefix_case_insensitive(current, prefix) {
+                if rest.is_empty() {
+                    return "";
+                }
+                // Allow optional whitespace before dash/colon separators (e.g. "Vorwort — ...")
+                // while rejecting mid-word matches (e.g. "Summarizing...").
+                let rest_after_ws = rest.trim_start();
+                let after_punct =
+                    rest_after_ws.trim_start_matches(['.', ':', '!', '—', '–', '-']);
+                if after_punct.len() < rest_after_ws.len()
+                    && (after_punct.is_empty()
+                        || after_punct.starts_with(char::is_whitespace))
+                {
+                    current = after_punct.trim_start();
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    current
+}
+
+/// Unicode-safe case-insensitive prefix match returning the remaining slice of `text`.
+fn strip_prefix_case_insensitive<'a>(text: &'a str, lowercase_prefix: &str) -> Option<&'a str> {
+    let mut text_chars = text.char_indices();
+    let mut prefix_chars = lowercase_prefix.chars();
+
+    while let Some(p_ch) = prefix_chars.next() {
+        let (_, t_ch) = text_chars.next()?;
+        let mut lower_iter = t_ch.to_lowercase();
+        let first_lc = lower_iter.next()?;
+        if first_lc != p_ch {
+            return None;
+        }
+        // Match any remaining chars from multi-char lowercase expansion
+        for extra_lc in lower_iter {
+            if prefix_chars.next()? != extra_lc {
+                return None;
+            }
+        }
+    }
+
+    match text_chars.next() {
+        Some((next_idx, _)) => Some(&text[next_idx..]),
+        None => Some(""),
+    }
 }
 
 fn truncate_to_single_sentence(text: &str, max_chars: usize) -> String {
@@ -1839,5 +2097,90 @@ modification date: <% tp.file.last_modified_date(\"YYYY-MM-DD HH:mm:ss\") %>
 
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_fix_pdf_hyphenation_variants() {
+        // Compound prefixes keep hyphen
+        assert_eq!(
+            fix_pdf_hyphenation("six- figure budgets and open- source tools"),
+            "six-figure budgets and open-source tools"
+        );
+        // Chained compounds
+        assert_eq!(
+            fix_pdf_hyphenation("a multi- step- pipeline for 64- bit systems"),
+            "a multi-step-pipeline for 64-bit systems"
+        );
+        // Mid-word PDF line-break splits drop hyphen (EN & DE)
+        assert_eq!(
+            fix_pdf_hyphenation("in- formation re- trieval and Verar- beitung of docu- ments"),
+            "information retrieval and Verarbeitung of documents"
+        );
+        // multi- exception for "multiple" vs "multi-agent"
+        assert_eq!(
+            fix_pdf_hyphenation("multi- ple multi- agent workflows"),
+            "multiple multi-agent workflows"
+        );
+        // Uppercase acronyms & capitalized continuations keep hyphen
+        assert_eq!(
+            fix_pdf_hyphenation("PDF- Dateien und KI- Assistenten mit AI- powered OCR"),
+            "PDF-Dateien und KI-Assistenten mit AI-powered OCR"
+        );
+        // Intentional already-joined compounds & spaced dashes stay untouched
+        assert_eq!(
+            fix_pdf_hyphenation("production-grade zero-trust setup - fully local"),
+            "production-grade zero-trust setup - fully local"
+        );
+        // German & English suspended hyphens (Ergänzungsbindestrich) must NOT be merged
+        assert_eq!(
+            fix_pdf_hyphenation("Ein- und Ausgang sowie short- and long-term goals"),
+            "Ein- und Ausgang sowie short- and long-term goals"
+        );
+        // Unicode soft hyphens
+        assert_eq!(
+            fix_pdf_hyphenation("Do\u{00AD}ku\u{00AD} ment"),
+            "Dokument"
+        );
+    }
+
+    #[test]
+    fn test_strip_intro_prefixes_en_and_de() {
+        assert_eq!(
+            strip_intro_prefixes("About this book. You do not need cloud APIs."),
+            "You do not need cloud APIs."
+        );
+        assert_eq!(
+            strip_intro_prefixes("Preface: About this guide. Build local search engines."),
+            "Build local search engines."
+        );
+        assert_eq!(
+            strip_intro_prefixes("Über dieses Buch: Dieses Handbuch erklärt lokale KI-Systeme."),
+            "Dieses Handbuch erklärt lokale KI-Systeme."
+        );
+        assert_eq!(
+            strip_intro_prefixes("Vorwort — Einführung in die Architektur."),
+            "Einführung in die Architektur."
+        );
+        // Standalone intro prefix returns empty so noise filter skips it
+        assert_eq!(strip_intro_prefixes("About this book."), "");
+        // Must NOT strip real words that happen to start with a prefix substring
+        assert_eq!(
+            strip_intro_prefixes("Summarizing complex documents requires care."),
+            "Summarizing complex documents requires care."
+        );
+    }
+
+    #[test]
+    fn test_description_refines_pdf_lead_in_and_hyphenation() {
+        let md = "\
+# The Ollama Assistant Handbook
+
+About this book. You do not need cloud APIs, massive infra- structure, or six- figure budgets to build a capable, private, production-grade AI assistant. Second sentence follows here.
+";
+        let desc = extract_description_from_markdown(md, "The_Ollama_Assistant_Handbook");
+        assert_eq!(
+            desc,
+            "You do not need cloud APIs, massive infrastructure, or six-figure budgets to build a capable, private, production-grade AI assistant."
+        );
     }
 }

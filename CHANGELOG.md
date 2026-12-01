@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Gracefully handle `BrokenPipe` errors when piping `--stdout` output (e.g. `documents_to_md file.epub --stdout | head`).
+- Refined frontmatter `description` heuristic to de-hyphenate PDF line-wrap artifacts (while preserving compound words and DE/EN suspended hyphens) and strip generic DE/EN meta lead-in prefixes (e.g. `About this book.`, `Über dieses Buch.`) (#1).
 
 ## [0.2.0] - 2026-11-29
 
