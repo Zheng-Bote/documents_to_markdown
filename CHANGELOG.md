@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Enhanced macOS `DocumentsToMd.app` Finder launcher (`assets/macos-launcher.sh`) with interactive selection for single file vs. folder, conversion mode (`--skip-existing` vs. `--preserve-frontmatter`), optional recursive subfolder scanning (`-r`), safe AppleScript dialog argument passing, and clean cancel handling (#9).
+- Added custom multi-resolution Retina macOS application icon (`assets/DocumentsToMd.icns`) registered via `CFBundleIconFile` in `DocumentsToMd.app/Contents/Info.plist` (#9).
+
 ### Changed
 - Updated `Makefile` target `macos-dmg` to use `diskutil image create from --volumeName ... --format UDZO` on modern macOS (eliminating `hdiutil create` deprecation warnings) with automatic fallback to `hdiutil create` on older macOS releases (#7).
 

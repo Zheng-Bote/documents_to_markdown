@@ -102,6 +102,8 @@ make macos-dmg
 make install
 ```
 
+Unter macOS bietet `DocumentsToMd.app` ein eigenes App-Icon sowie einen interaktiven Finder-Dialog mit Auswahl von Einzeldatei oder Ordner, Konvertierungsmodus (`--skip-existing` vs. `--preserve-frontmatter`) und optionalem rekursivem Scan (`-r`). Drag-and-Drop und direkte CLI-Argumente werden weiterhin unverändert durchgereicht.
+
 ---
 
 ## Verwendung
