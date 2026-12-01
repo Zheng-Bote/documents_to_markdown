@@ -95,6 +95,8 @@ Options:
       --source-format <FMT>  Format des `source`-Links im YAML-Frontmatter [Standard: relative]
                              [mögliche Werte: relative, wikilink, file-uri, absolute]
       --vault-root <ORDNER>  Optionales Obsidian-Vault-Stammverzeichnis (für Vault-relative `--source-format wikilink`-Links)
+      --frontmatter-template <PFAD>
+                             Pfad zu einer externen Obsidian-/Templater-Frontmatter-Vorlage (auch via `DOCUMENTS_TO_MD_TEMPLATE`)
   -v, --verbose              Ausführliche Ausgabe (listet u.a. ignorierte schlechtere Formate, Hardware-Profil und OCR-Statistiken auf)
   -h, --help                 Hilfe anzeigen (Kurzübersicht mit `-h`, ausführliche Hilfe mit `--help`)
   -V, --version              Programm-, anydoc- und pdf-inspector-Version anzeigen

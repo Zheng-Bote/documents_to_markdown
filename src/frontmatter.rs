@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::{Context, Result, bail};
 use chrono::Local;
 use clap::ValueEnum;
 use quick_xml::Reader;
@@ -43,13 +44,16 @@ pub struct FrontmatterOptions {
     pub enabled: bool,
     pub preserve_existing: bool,
     pub note_type: String,
+    pub note_type_explicit: bool,
     pub notebook: Option<String>,
     pub status: String,
+    pub status_explicit: bool,
     pub description: Option<String>,
     pub extra_tags: Vec<String>,
     pub max_tags: usize,
     pub source_format: SourceFormat,
     pub vault_root: Option<PathBuf>,
+    pub template: Option<FrontmatterTemplate>,
 }
 
 impl Default for FrontmatterOptions {
@@ -58,14 +62,228 @@ impl Default for FrontmatterOptions {
             enabled: true,
             preserve_existing: false,
             note_type: DEFAULT_NOTE_TYPE.to_string(),
+            note_type_explicit: false,
             notebook: None,
             status: String::new(),
+            status_explicit: false,
             description: None,
             extra_tags: Vec::new(),
             max_tags: DEFAULT_MAX_TAGS,
             source_format: SourceFormat::Relative,
             vault_root: None,
+            template: None,
         }
+    }
+}
+
+/// Parsed external YAML frontmatter template (e.g. an Obsidian/Templater `entity.md` file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmatterTemplate {
+    lines: Vec<String>,
+}
+
+impl FrontmatterTemplate {
+    /// Loads and validates a YAML frontmatter template from disk.
+    /// Fails fast if the file cannot be read or contains no valid YAML frontmatter block.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path).with_context(|| {
+            format!("Could not read frontmatter template file {}", path.display())
+        })?;
+        Self::parse(&content).with_context(|| {
+            format!(
+                "Invalid frontmatter template {}: expected a valid YAML frontmatter block delimited by `---`",
+                path.display()
+            )
+        })
+    }
+
+    /// Parses a YAML frontmatter template from Markdown content, ignoring any body below
+    /// the closing `---` and stripping comment-only / blank lines.
+    pub fn parse(content: &str) -> Result<Self> {
+        let Some(yaml_block) = extract_existing_frontmatter(content) else {
+            bail!("Missing or invalid YAML frontmatter block (must start and end with `---` and contain at least one YAML key)");
+        };
+
+        let mut raw_lines: Vec<&str> = yaml_block.lines().collect();
+        // Drop opening `---` and closing `---` / `...`
+        if !raw_lines.is_empty() {
+            raw_lines.remove(0);
+        }
+        if !raw_lines.is_empty() {
+            raw_lines.pop();
+        }
+
+        let lines: Vec<String> = raw_lines
+            .into_iter()
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('#')
+            })
+            .map(|line| line.trim_end_matches('\r').to_string())
+            .collect();
+
+        if lines.is_empty() {
+            bail!("YAML frontmatter template contains no properties");
+        }
+
+        Ok(Self { lines })
+    }
+
+    /// Renders the external template using the computed `FrontmatterData` and CLI overrides,
+    /// preserving custom properties and substituting known keys and placeholders.
+    pub fn render(&self, data: &FrontmatterData, options: &FrontmatterOptions) -> String {
+        let mut rendered_lines = Vec::with_capacity(self.lines.len() + 2);
+        rendered_lines.push("---".to_string());
+
+        let mut skip_indented_block = false;
+
+        for line in &self.lines {
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+            if is_indented {
+                if skip_indented_block {
+                    continue;
+                }
+                rendered_lines.push(substitute_placeholders(line, data));
+                continue;
+            }
+            skip_indented_block = false;
+
+            let Some((raw_key, raw_rest)) = line.split_once(':') else {
+                rendered_lines.push(substitute_placeholders(line, data));
+                continue;
+            };
+
+            let key_lower = raw_key.trim().to_ascii_lowercase();
+            let val_trimmed = raw_rest.trim();
+
+            match key_lower.as_str() {
+                "type" => {
+                    if options.note_type_explicit || is_empty_or_placeholder_value(val_trimmed) {
+                        rendered_lines.push(format!(
+                            "{raw_key}: {}",
+                            format_yaml_plain_or_quoted(&data.note_type)
+                        ));
+                    } else {
+                        rendered_lines.push(line.clone());
+                    }
+                }
+                "title" => {
+                    rendered_lines.push(format!(
+                        "{raw_key}: {}",
+                        format_yaml_double_quoted(&data.title)
+                    ));
+                }
+                "description" => {
+                    if options.description.is_some()
+                        || is_empty_or_placeholder_value(val_trimmed)
+                        || !data.description.is_empty()
+                    {
+                        rendered_lines.push(format!(
+                            "{raw_key}: {}",
+                            format_yaml_double_quoted(&data.description)
+                        ));
+                    } else {
+                        rendered_lines.push(line.clone());
+                    }
+                }
+                "status" => {
+                    if options.status_explicit || is_empty_or_placeholder_value(val_trimmed) {
+                        rendered_lines.push(format!(
+                            "{raw_key}: {}",
+                            format_yaml_double_quoted(&data.status)
+                        ));
+                    } else {
+                        rendered_lines.push(line.clone());
+                    }
+                }
+                "notebook" => {
+                    if options.notebook.is_some() || is_empty_or_placeholder_value(val_trimmed) {
+                        rendered_lines.push(format!(
+                            "{raw_key}: {}",
+                            format_yaml_double_quoted(&data.notebook)
+                        ));
+                    } else {
+                        rendered_lines.push(line.clone());
+                    }
+                }
+                "tags" => {
+                    // Replace empty/placeholder tag blocks with extracted + CLI tags.
+                    // If the template uses a block list (`tags:\n  - foo`), skip its child lines.
+                    if val_trimmed.is_empty() {
+                        skip_indented_block = true;
+                    }
+                    rendered_lines.push(format!("{raw_key}: {}", format_yaml_tags(&data.tags)));
+                }
+                "source" => {
+                    rendered_lines.push(format!(
+                        "{raw_key}: {}",
+                        format_yaml_double_quoted(&data.source)
+                    ));
+                }
+                "creation date" | "creation_date" => {
+                    if is_empty_or_placeholder_value(val_trimmed) {
+                        rendered_lines.push(format!("{raw_key}: {}", data.creation_date));
+                    } else {
+                        rendered_lines.push(substitute_placeholders(line, data));
+                    }
+                }
+                "modification date" | "modification_date" => {
+                    if val_trimmed.contains("tp.file.last_modified_date") {
+                        // Preserve Templater last_modified_date expression verbatim
+                        rendered_lines.push(line.clone());
+                    } else if val_trimmed.is_empty() {
+                        rendered_lines.push(format!("{raw_key}: {}", data.modification_date));
+                    } else {
+                        rendered_lines.push(substitute_placeholders(line, data));
+                    }
+                }
+                _ => {
+                    rendered_lines.push(substitute_placeholders(line, data));
+                }
+            }
+        }
+
+        rendered_lines.push("---".to_string());
+        rendered_lines.join("\n")
+    }
+}
+
+fn is_empty_or_placeholder_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.is_empty()
+        || trimmed == "\"\""
+        || trimmed == "''"
+        || trimmed.contains("<%")
+        || trimmed.contains("{{")
+}
+
+fn substitute_placeholders(line: &str, data: &FrontmatterData) -> String {
+    let mut out = line.to_string();
+    // Templater placeholders
+    out = out.replace("<% tp.file.title %>", &data.title);
+    out = out.replace("<% tp.file.folder() %>", &data.notebook);
+    out = out.replace("<% tp.file.creation_date() %>", &data.creation_date);
+    // Lightweight mustache-style placeholders for custom properties
+    out = out.replace("{{title}}", &data.title);
+    out = out.replace("{{description}}", &data.description);
+    out = out.replace("{{source}}", &data.source);
+    out = out.replace("{{notebook}}", &data.notebook);
+    out = out.replace("{{type}}", &data.note_type);
+    out = out.replace("{{status}}", &data.status);
+    out = out.replace("{{tags}}", &format_yaml_tags(&data.tags));
+    out = out.replace("{{creation_date}}", &data.creation_date);
+    out
+}
+
+fn format_yaml_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        "[]".to_string()
+    } else {
+        let rendered: Vec<String> = tags
+            .iter()
+            .map(|t| format_yaml_plain_or_quoted(t))
+            .collect();
+        format!("[{}]", rendered.join(", "))
     }
 }
 
@@ -95,16 +313,7 @@ impl FrontmatterData {
     /// Renders the YAML frontmatter block (`---\n...\n---`) matching the `entity.md` schema.
     pub fn render_yaml(&self) -> String {
         let type_val = format_yaml_plain_or_quoted(&self.note_type);
-        let tags_val = if self.tags.is_empty() {
-            "[]".to_string()
-        } else {
-            let rendered: Vec<String> = self
-                .tags
-                .iter()
-                .map(|t| format_yaml_plain_or_quoted(t))
-                .collect();
-            format!("[{}]", rendered.join(", "))
-        };
+        let tags_val = format_yaml_tags(&self.tags);
 
         format!(
             "---\n\
@@ -159,7 +368,10 @@ pub fn apply_frontmatter_with_status(
     }
 
     let data = build_frontmatter_data(&markdown, source_path, output_path, options);
-    let yaml = data.render_yaml();
+    let yaml = match &options.template {
+        Some(template) => template.render(&data, options),
+        None => data.render_yaml(),
+    };
     (combine_frontmatter_and_body(&yaml, &markdown), false)
 }
 
@@ -2597,6 +2809,138 @@ Moderne Vektor Suche unterstützt hybride Abfragen für lokale KI.
         );
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn test_external_frontmatter_template_obsidian_entity_and_custom_fields() -> anyhow::Result<()> {
+        let template_src = r#"---
+type: <% (await tp.system.suggester(["Note", "Reference", "ADR"])) ?? "Note" %>
+title: "<% tp.file.title %>"
+# Comment that must be stripped
+description: ""
+status: "draft"
+notebook: "<% tp.file.folder() %>"
+tags: []
+# Knowledge graph relations
+uses: []
+owner: "platform-team"
+summary_ref: "{{title}} ({{notebook}})"
+source: ""
+creation date: <% tp.file.creation_date() %>
+modification date: <% tp.file.last_modified_date("dddd Do MMMM YYYY HH:mm:ss") %>
+---
+
+# <% tp.file.title %>
+
+## Überblick
+Body boilerplate that must be ignored.
+"#;
+
+        let tpl = FrontmatterTemplate::parse(template_src)?;
+        let data = FrontmatterData {
+            note_type: "Reference".to_string(),
+            title: "Search_Engine".to_string(),
+            description: "Local hybrid search architecture.".to_string(),
+            status: String::new(),
+            notebook: "research".to_string(),
+            tags: vec!["search-engine".to_string(), "local-ai".to_string()],
+            source: "../Search_Engine.epub".to_string(),
+            api: String::new(),
+            creation_date: "2026-12-01 13:55".to_string(),
+            modification_date: MODIFICATION_DATE_TEMPLATE.to_string(),
+        };
+
+        // 1. Default options: static template `status: "draft"` is preserved; comments & body stripped;
+        //    Templater modification date expression preserved verbatim; custom fields kept + substituted.
+        let opts = FrontmatterOptions::default();
+        let rendered = tpl.render(&data, &opts);
+        assert!(rendered.starts_with("---\ntype: Reference\n"));
+        assert!(rendered.contains("title: \"Search_Engine\"\n"));
+        assert!(rendered.contains("description: \"Local hybrid search architecture.\"\n"));
+        assert!(rendered.contains("status: \"draft\"\n"));
+        assert!(rendered.contains("notebook: \"research\"\n"));
+        assert!(rendered.contains("tags: [search-engine, local-ai]\n"));
+        assert!(rendered.contains("uses: []\n"));
+        assert!(rendered.contains("owner: \"platform-team\"\n"));
+        assert!(rendered.contains("summary_ref: \"Search_Engine (research)\"\n"));
+        assert!(rendered.contains("source: \"../Search_Engine.epub\"\n"));
+        assert!(rendered.contains("creation date: 2026-12-01 13:55\n"));
+        assert!(rendered.contains(
+            "modification date: <% tp.file.last_modified_date(\"dddd Do MMMM YYYY HH:mm:ss\") %>\n"
+        ));
+        assert!(!rendered.contains("# Comment"));
+        assert!(!rendered.contains("Body boilerplate"));
+
+        // 2. Explicit CLI overrides beat static template values
+        let override_opts = FrontmatterOptions {
+            note_type: "ADR".to_string(),
+            note_type_explicit: true,
+            status: "accepted".to_string(),
+            status_explicit: true,
+            ..Default::default()
+        };
+        let mut override_data = data.clone();
+        override_data.note_type = "ADR".to_string();
+        override_data.status = "accepted".to_string();
+        let rendered_override = tpl.render(&override_data, &override_opts);
+        assert!(rendered_override.contains("type: ADR\n"));
+        assert!(rendered_override.contains("status: \"accepted\"\n"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_external_template_validation_and_preserve_interaction() -> anyhow::Result<()> {
+        // Invalid templates fail fast
+        assert!(FrontmatterTemplate::parse("# No frontmatter here\n").is_err());
+        assert!(FrontmatterTemplate::parse("---\n# Only comment\n---\n").is_err());
+        assert!(
+            FrontmatterTemplate::from_file(Path::new("/nonexistent/documents_to_md_tpl.md"))
+                .is_err()
+        );
+
+        // Template + --preserve-frontmatter: existing frontmatter wins over template
+        let temp_dir = std::env::temp_dir().join(format!(
+            "documents_to_md_tpl_preserve_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir)?;
+
+        let tpl_path = temp_dir.join("custom.md");
+        fs::write(
+            &tpl_path,
+            "---\ntype: CustomType\ntitle: \"\"\ncustom_flag: true\nsource: \"\"\n---\n",
+        )?;
+        let tpl = FrontmatterTemplate::from_file(&tpl_path)?;
+
+        let src_path = temp_dir.join("doc.csv");
+        File::create(&src_path)?.write_all(b"A\nB\n")?;
+
+        let existing_md = temp_dir.join("doc.md");
+        fs::write(&existing_md, "---\ntype: Preserved\ntitle: \"KeepMe\"\n---\n\nOld\n")?;
+
+        let opts = FrontmatterOptions {
+            preserve_existing: true,
+            template: Some(tpl.clone()),
+            ..Default::default()
+        };
+        let (out_preserved, was_preserved) =
+            apply_frontmatter_with_status("New body\n".to_string(), &src_path, Some(&existing_md), &opts);
+        assert!(was_preserved);
+        assert!(out_preserved.starts_with("---\ntype: Preserved\ntitle: \"KeepMe\"\n---"));
+
+        // Brand-new target file uses the loaded template
+        let fresh_md = temp_dir.join("fresh.md");
+        let (out_fresh, was_fresh_preserved) =
+            apply_frontmatter_with_status("Fresh body\n".to_string(), &src_path, Some(&fresh_md), &opts);
+        assert!(!was_fresh_preserved);
+        assert!(out_fresh.contains("type: CustomType\n"));
+        assert!(out_fresh.contains("custom_flag: true\n"));
+        assert!(out_fresh.contains("source: \"doc.csv\"\n"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }

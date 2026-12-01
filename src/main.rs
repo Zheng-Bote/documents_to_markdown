@@ -13,7 +13,7 @@ use clap::Parser;
 use walkdir::WalkDir;
 
 use crate::frontmatter::{
-    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, SourceFormat,
+    DEFAULT_MAX_TAGS, DEFAULT_NOTE_TYPE, FrontmatterOptions, FrontmatterTemplate, SourceFormat,
     apply_frontmatter_with_status,
 };
 use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
@@ -134,16 +134,16 @@ struct Cli {
     preserve_frontmatter: bool,
 
     /// Note `type` field in generated YAML frontmatter (default: `Reference`)
-    #[arg(long = "type", default_value = DEFAULT_NOTE_TYPE, value_name = "TYPE")]
-    note_type: String,
+    #[arg(long = "type", value_name = "TYPE")]
+    note_type: Option<String>,
 
     /// Override `notebook` field in YAML frontmatter (defaults to target folder name)
     #[arg(long, value_name = "NAME")]
     notebook: Option<String>,
 
     /// Optional `status` field in YAML frontmatter (e.g. `active`, `deprecated`)
-    #[arg(long, default_value = "", value_name = "STATUS")]
-    status: String,
+    #[arg(long, value_name = "STATUS")]
+    status: Option<String>,
 
     /// Override auto-extracted `description` field in YAML frontmatter
     #[arg(long, value_name = "TEXT")]
@@ -165,6 +165,10 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     vault_root: Option<PathBuf>,
 
+    /// Path to an external Obsidian/Templater YAML frontmatter template file (also via `DOCUMENTS_TO_MD_TEMPLATE`)
+    #[arg(long, value_name = "PATH")]
+    frontmatter_template: Option<PathBuf>,
+
     /// Verbose output (lists ignored lower-priority formats, hardware profile details, and OCR statistics)
     #[arg(short, long)]
     verbose: bool,
@@ -179,19 +183,45 @@ struct Cli {
 }
 
 impl Cli {
-    fn frontmatter_options(&self) -> FrontmatterOptions {
-        FrontmatterOptions {
+    fn resolve_template_path(&self) -> Option<PathBuf> {
+        self.frontmatter_template.clone().or_else(|| {
+            std::env::var_os("DOCUMENTS_TO_MD_TEMPLATE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    }
+
+    fn build_frontmatter_options(&self) -> Result<FrontmatterOptions> {
+        let template = if let Some(template_path) = self.resolve_template_path() {
+            // Validate explicitly supplied CLI template path even if --no-frontmatter is set;
+            // only skip loading env var fallback when --no-frontmatter is active.
+            if self.frontmatter_template.is_some() || !self.no_frontmatter {
+                Some(FrontmatterTemplate::from_file(&template_path)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(FrontmatterOptions {
             enabled: !self.no_frontmatter,
             preserve_existing: self.preserve_frontmatter,
-            note_type: self.note_type.clone(),
+            note_type: self
+                .note_type
+                .clone()
+                .unwrap_or_else(|| DEFAULT_NOTE_TYPE.to_string()),
+            note_type_explicit: self.note_type.is_some(),
             notebook: self.notebook.clone(),
-            status: self.status.clone(),
+            status: self.status.clone().unwrap_or_default(),
+            status_explicit: self.status.is_some(),
             description: self.description.clone(),
             extra_tags: self.tags.clone(),
             max_tags: self.max_tags,
             source_format: self.source_format,
             vault_root: self.vault_root.clone(),
-        }
+            template,
+        })
     }
 }
 
@@ -434,7 +464,7 @@ fn convert_single_file(
         );
     }
 
-    let fm_options = cli.frontmatter_options();
+    let fm_options = cli.build_frontmatter_options()?;
 
     if cli.stdout {
         if cli.dry_run {
@@ -553,7 +583,7 @@ fn convert_directory(
         return Ok(true);
     }
 
-    let fm_options = cli.frontmatter_options();
+    let fm_options = cli.build_frontmatter_options()?;
     let mut converted_count = 0usize;
     let mut skipped_duplicates_count = 0usize;
     let mut skipped_existing_count = 0usize;
@@ -720,6 +750,9 @@ fn run() -> Result<bool> {
         bail!("Input path does not exist: {}", input.display());
     }
 
+    // Fail fast on invalid --frontmatter-template before starting any conversion
+    let _ = cli.build_frontmatter_options()?;
+
     if input.is_dir() {
         convert_directory(&cli, input, &plan)
     } else {
@@ -843,14 +876,15 @@ mod tests {
             hw_info: false,
             no_frontmatter: false,
             preserve_frontmatter: false,
-            note_type: DEFAULT_NOTE_TYPE.to_string(),
+            note_type: None,
             notebook: None,
-            status: String::new(),
+            status: None,
             description: None,
             tags: Vec::new(),
             max_tags: DEFAULT_MAX_TAGS,
             source_format: SourceFormat::Relative,
             vault_root: None,
+            frontmatter_template: None,
             verbose: true,
             help: None,
             version: None,
@@ -952,5 +986,17 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli_abs.source_format, SourceFormat::Absolute);
+
+        let cli_tpl = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--frontmatter-template",
+            "/tmp/entity.md",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_tpl.frontmatter_template,
+            Some(PathBuf::from("/tmp/entity.md"))
+        );
     }
 }
