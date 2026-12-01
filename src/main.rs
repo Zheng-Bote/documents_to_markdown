@@ -1,6 +1,7 @@
 mod config;
 mod frontmatter;
 mod hardware;
+mod ollama;
 mod pdf_ocr;
 
 use std::collections::BTreeMap;
@@ -19,6 +20,7 @@ use crate::frontmatter::{
     apply_frontmatter_with_status,
 };
 use crate::hardware::{HardwareOptimizationPlan, HardwareProfilePreset};
+use crate::ollama::OllamaConfig;
 use crate::pdf_ocr::{CliOcrMode, convert_pdf_hybrid};
 
 const VERSION_INFO: &str = concat!(
@@ -179,6 +181,18 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     frontmatter_template: Option<PathBuf>,
 
+    /// Opt-in local Ollama model for semantic frontmatter `description` and `tags` (default: disabled / 100% offline)
+    #[arg(long, value_name = "MODEL")]
+    ollama_model: Option<String>,
+
+    /// Base URL for local Ollama HTTP API (default: `OLLAMA_HOST` or `http://127.0.0.1:11434`)
+    #[arg(long, value_name = "URL")]
+    ollama_url: Option<String>,
+
+    /// HTTP timeout in seconds for Ollama enrichment requests (default: `30`)
+    #[arg(long, value_name = "SECONDS")]
+    ollama_timeout: Option<u64>,
+
     /// Verbose output (lists ignored lower-priority formats, hardware profile details, and OCR statistics)
     #[arg(short, long)]
     verbose: bool,
@@ -260,6 +274,24 @@ impl Cli {
         let note_type_val = self.note_type.clone().or_else(|| cfg.note_type.clone());
         let status_val = self.status.clone().or_else(|| cfg.status.clone());
 
+        // Opt-in local Ollama enrichment: CLI --ollama-model > config ollama_model
+        let ollama_model = self
+            .ollama_model
+            .clone()
+            .or_else(|| cfg.ollama_model.clone())
+            .filter(|m| !m.trim().is_empty());
+        let env_ollama_host = std::env::var("OLLAMA_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let ollama_url = self
+            .ollama_url
+            .clone()
+            .or(env_ollama_host)
+            .or_else(|| cfg.ollama_url.clone());
+        let ollama_timeout = self.ollama_timeout.or(cfg.ollama_timeout);
+        let ollama = ollama_model
+            .map(|model| OllamaConfig::new(model, ollama_url.as_deref(), ollama_timeout));
+
         let frontmatter = FrontmatterOptions {
             enabled: frontmatter_enabled,
             preserve_existing: preserve_frontmatter,
@@ -279,6 +311,7 @@ impl Cli {
                 .unwrap_or(SourceFormat::Relative),
             vault_root: self.vault_root.clone().or_else(|| cfg.vault_root.clone()),
             template,
+            ollama,
         };
 
         Ok(EffectiveSettings {
@@ -976,6 +1009,9 @@ mod tests {
             source_format: None,
             vault_root: None,
             frontmatter_template: None,
+            ollama_model: None,
+            ollama_url: None,
+            ollama_timeout: None,
             verbose: true,
             help: None,
             version: None,
@@ -1176,6 +1212,25 @@ dpi = 120
         assert_eq!(eff_override.frontmatter.extra_tags, vec!["from-cli"]);
         assert_eq!(eff_override.ocr, CliOcrMode::Force);
         assert_eq!(eff_override.ocr_dpi, Some(200.0));
+        assert!(eff_override.frontmatter.ollama.is_none());
+
+        // Ollama CLI flags override config values
+        let cli_ollama = Cli::try_parse_from([
+            "documents_to_md",
+            "data",
+            "--ollama-model",
+            "llama3.2:3b",
+            "--ollama-url",
+            "http://localhost:11434/",
+            "--ollama-timeout",
+            "45",
+        ])
+        .unwrap();
+        let eff_ollama = cli_ollama.resolve_settings(&cfg)?;
+        let ollama_cfg = eff_ollama.frontmatter.ollama.expect("ollama enabled");
+        assert_eq!(ollama_cfg.model, "llama3.2:3b");
+        assert_eq!(ollama_cfg.url, "http://localhost:11434");
+        assert_eq!(ollama_cfg.timeout_secs, 45);
         Ok(())
     }
 }

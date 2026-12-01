@@ -52,3 +52,13 @@ Licensed under the MIT License.
 quick-xml
 Copyright (c) Johann Tuffe and quick-xml Contributors (https://github.com/tafia/quick-xml)
 Licensed under the MIT License.
+
+-------------------------------------------------------------------------------
+ureq
+Copyright (c) Martin Algesten and ureq Contributors (https://github.com/algesten/ureq)
+Licensed under the Apache License, Version 2.0 or MIT License.
+
+-------------------------------------------------------------------------------
+serde & serde_json
+Copyright (c) Erick Tryzelaar, David Tolnay, and serde Contributors (https://github.com/serde-rs/serde)
+Licensed under the Apache License, Version 2.0 or MIT License.

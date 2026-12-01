@@ -50,6 +50,11 @@ pub struct AppConfig {
     // Hardware profile
     pub hw_profile: Option<HardwareProfilePreset>,
 
+    // Optional local Ollama enrichment
+    pub ollama_model: Option<String>,
+    pub ollama_url: Option<String>,
+    pub ollama_timeout: Option<u64>,
+
     /// Source file paths that were loaded (for verbose diagnostics).
     pub loaded_paths: Vec<PathBuf>,
 }
@@ -110,6 +115,15 @@ impl AppConfig {
         }
         if overlay.hw_profile.is_some() {
             self.hw_profile = overlay.hw_profile;
+        }
+        if overlay.ollama_model.is_some() {
+            self.ollama_model = overlay.ollama_model;
+        }
+        if overlay.ollama_url.is_some() {
+            self.ollama_url = overlay.ollama_url;
+        }
+        if overlay.ollama_timeout.is_some() {
+            self.ollama_timeout = overlay.ollama_timeout;
         }
         self.loaded_paths.extend(overlay.loaded_paths);
     }
@@ -178,9 +192,12 @@ impl AppConfig {
                     bail!("{source_label}:{line_no}: invalid section header `{cleaned}`");
                 }
                 let section = cleaned[1..cleaned.len() - 1].trim().to_ascii_lowercase();
-                if !matches!(section.as_str(), "frontmatter" | "ocr" | "hardware") {
+                if !matches!(
+                    section.as_str(),
+                    "frontmatter" | "ocr" | "hardware" | "ollama"
+                ) {
                     bail!(
-                        "{source_label}:{line_no}: unknown configuration section `[{section}]` (allowed: [frontmatter], [ocr], [hardware])"
+                        "{source_label}:{line_no}: unknown configuration section `[{section}]` (allowed: [frontmatter], [ocr], [hardware], [ollama])"
                     );
                 }
                 current_section = section;
@@ -358,6 +375,27 @@ fn apply_config_entry(
         "hw_profile" | "hardware.profile" | "hardware.hw_profile" => {
             let s = parse_toml_string(raw_val).with_context(ctx)?;
             cfg.hw_profile = Some(parse_hw_profile(&s).with_context(ctx)?);
+        }
+
+        // Optional local Ollama enrichment (both top-level and under [ollama])
+        "ollama_model" | "ollama.model" => {
+            let s = parse_toml_string(raw_val).with_context(ctx)?;
+            if !s.trim().is_empty() {
+                cfg.ollama_model = Some(s.trim().to_string());
+            }
+        }
+        "ollama_url" | "ollama.url" => {
+            let s = parse_toml_string(raw_val).with_context(ctx)?;
+            if !s.trim().is_empty() {
+                cfg.ollama_url = Some(s.trim().to_string());
+            }
+        }
+        "ollama_timeout" | "ollama.timeout" | "ollama.timeout_secs" => {
+            let secs = parse_toml_usize(raw_val).with_context(ctx)? as u64;
+            if secs == 0 {
+                bail!("{source_label}:{line_no}: `ollama_timeout` must be >= 1 second");
+            }
+            cfg.ollama_timeout = Some(secs);
         }
 
         other => {
@@ -605,6 +643,11 @@ offline = true
 
 [hardware]
 profile = "mac-m1-32g"
+
+[ollama]
+model = "qwen2.5:7b"
+url = "http://127.0.0.1:11434"
+timeout = 45
 "#;
 
         let base = Path::new("/tmp/project");
@@ -631,6 +674,9 @@ profile = "mac-m1-32g"
         assert_eq!(cfg.ocr_dpi, Some(180.0));
         assert_eq!(cfg.ocr_offline, Some(true));
         assert_eq!(cfg.hw_profile, Some(HardwareProfilePreset::MacM1_32g));
+        assert_eq!(cfg.ollama_model.as_deref(), Some("qwen2.5:7b"));
+        assert_eq!(cfg.ollama_url.as_deref(), Some("http://127.0.0.1:11434"));
+        assert_eq!(cfg.ollama_timeout, Some(45));
         Ok(())
     }
 
