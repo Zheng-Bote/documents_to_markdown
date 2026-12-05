@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 ### Added
-- **Document Title Detection for Frontmatter `title`**:
+- **Document Title Detection for Frontmatter `title` (#20)**:
   - `title` is now resolved as: plausible embedded metadata title (EPUB/ODF/OOXML `dc:title`, PDF `/Title`) > first meaningful `# H1` heading > file name (previous behaviour).
   - Rejects junk metadata titles (file names, filesystem paths, authoring-tool defaults such as `Microsoft Word - …` / `Adobe Illustrator Artwork`, opaque IDs) and skips front-matter headings (Contents, Copyright, Preface, Impressum, …); gives up at chapter-like headings.
   - Templater `<% tp.file.title %>` still resolves to the file name; `{{title}}` uses the document title.
