@@ -60,7 +60,7 @@ By default, every converted Markdown document begins with a structured YAML fron
 ```yaml
 ---
 type: Reference
-title: "Local_AI_Search_Engine"
+title: "Local AI Search Engine"
 description: "A practical guide to indexing, embedding and searching documents with open-source AI."
 status: ""
 notebook: "data"
@@ -78,6 +78,7 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 ---
 ```
 
+- **Document Title Detection:** `title` is taken from the embedded metadata title (`dc:title`, PDF `/Title`) when plausible, otherwise from the first meaningful `# H1` heading (skipping Contents, Copyright, Preface, …), and finally from the file name. Templater `<% tp.file.title %>` keeps resolving to the file name; `fill-empty` upgrades titles that only repeat the file name.
 - **Offline Metadata & Heuristics:** Reads embedded metadata from PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`), and EPUB (`.opf`), falling back to pure-Rust heuristics (with PDF line-wrap de-hyphenation, DE/EN intro-prefix filtering, and weighted heading/title bigram tag extraction).
 - **Safe Re-Conversion (`--preserve-frontmatter`):** Retains your existing manually curated YAML frontmatter verbatim when updating the converted Markdown body below it.
 - **Direct Frontmatter Backfill (`--update-frontmatter <missing|fill-empty>`):** Add missing frontmatter (`missing`) or backfill missing schema keys & empty values (`fill-empty`) directly on existing `.md` files (single file or recursive folder) without re-converting PDF/Office sources. Automatically links matching original files in the same folder or `--source-dir <DIR>` by format priority.

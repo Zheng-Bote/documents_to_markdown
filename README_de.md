@@ -60,7 +60,7 @@ Standardmäßig beginnt jede konvertierte Markdown-Datei mit einem strukturierte
 ```yaml
 ---
 type: Reference
-title: "Local_AI_Search_Engine"
+title: "Local AI Search Engine"
 description: "A practical guide to indexing, embedding and searching documents with open-source AI."
 status: ""
 notebook: "data"
@@ -78,6 +78,7 @@ modification date: <% tp.file.last_modified_date("YYYY-MM-DD HH:mm:ss") %>
 ---
 ```
 
+- **Titelerkennung:** `title` stammt aus dem eingebetteten Metadaten-Titel (`dc:title`, PDF `/Title`), sofern plausibel, sonst aus der ersten aussagekräftigen `# H1`-Überschrift (Inhalt, Copyright, Vorwort usw. werden übersprungen) und zuletzt aus dem Dateinamen. Templater `<% tp.file.title %>` liefert weiterhin den Dateinamen; `fill-empty` ersetzt Titel, die nur den Dateinamen wiederholen.
 - **Offline-Metadaten & Heuristiken:** Liest eingebettete Dokument-Metadaten aus PDF (`/Info`), OOXML (`docProps/core.xml`), ODF (`meta.xml`) und EPUB (`.opf`) und nutzt als Fallback Pure-Rust-Heuristiken (inkl. PDF-De-Hyphenation, DE/EN-Vorspann-Filterung und gewichteter Überschriften-/Titel-Bigramm-Tag-Extraktion).
 - **Sichere Re-Konvertierung (`--preserve-frontmatter`):** Behält manuell gepflegtes YAML-Frontmatter unverändert bei und aktualisiert nur den Markdown-Inhalt darunter.
 - **Direktes Frontmatter-Update (`--update-frontmatter <missing|fill-empty>`):** Ergänzt fehlendes Frontmatter (`missing`) oder füllt fehlende Schema-Keys und leere Felder (`fill-empty`) direkt in bestehenden `.md`-Dateien (Einzeldatei oder rekursiver Ordner) nach – ganz ohne Neu-Konvertierung von PDF/Office. Verknüpft automatisch passende Originaldateien im selben Ordner oder via `--source-dir <ORDNER>` nach Format-Priorität.

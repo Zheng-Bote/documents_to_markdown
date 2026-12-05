@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Document Title Detection for Frontmatter `title`**:
+  - `title` is now resolved as: plausible embedded metadata title (EPUB/ODF/OOXML `dc:title`, PDF `/Title`) > first meaningful `# H1` heading > file name (previous behaviour).
+  - Rejects junk metadata titles (file names, filesystem paths, authoring-tool defaults such as `Microsoft Word - …` / `Adobe Illustrator Artwork`, opaque IDs) and skips front-matter headings (Contents, Copyright, Preface, Impressum, …); gives up at chapter-like headings.
+  - Templater `<% tp.file.title %>` still resolves to the file name; `{{title}}` uses the document title.
+  - `--update-frontmatter fill-empty` upgrades titles that merely repeat the file name, while curated titles are preserved.
 - **Full Environment Variable Support (`DOCUMENTS_TO_MD_*`) (#18)**:
   - Every CLI parameter can now be configured via its corresponding `DOCUMENTS_TO_MD_<PARAM>` environment variable (preserving backwards compatibility with `DOCUMENTS_TO_MD_TEMPLATE` and `OLLAMA_HOST`).
   - Enforces strict configuration precedence (`CLI > ENV > local .documents_to_md.toml > user config.toml > defaults`), supports `~/` path expansion and flexible booleans (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`), and fails fast on invalid values or contradictory environment pairs.
