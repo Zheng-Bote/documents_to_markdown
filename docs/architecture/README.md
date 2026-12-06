@@ -58,7 +58,8 @@ Struktur:
 
 ![System Context (C4)](structurizr/SystemContext.svg)
 
-**Legende:** <div><small>![C4-Legende](structurizr/SystemContext-key.svg)</small></div>
+**Legende:**
+<img src="structurizr/SystemContext-key.svg" height="100" alt="C4 Legende">
 
 Die C4-Ansicht ist eine zweite, streng systemorientierte Darstellung desselben
 Systemkontexts. Sie fokussiert Akteure, das System in Scope und direkte externe
