@@ -1,0 +1,124 @@
+title: |md
+  # Laufzeit-Ablauf der Konvertierung
+  Von der CLI-Eingabe zur Markdown-Datei
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 5
+grid-gap: 24
+
+classes: {
+  io: { style: { fill: "#f8fafc"; stroke: "#334155"; font-color: "#0f172a"; border-radius: 20; font-size: 13 } }
+  step: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  decision: { style: { fill: "#ffedd5"; stroke: "#ea580c"; font-color: "#0f172a"; border-radius: 6; font-size: 12 } }
+  action: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  result: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  skip: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 12; stroke-dash: 4 } }
+}
+
+stage1: "1 · Start und Konfiguration" {
+  direction: down
+  start: "documents_to_md\n[INPUT] [OPTIONS]" { class: io; shape: oval }
+  parse: "Cli::parse()\nEnvOverrides::from_process_env()" { class: step }
+  loadcfg: "AppConfig::load()\nUser-TOML + Local-TOML\n(oder --config / --no-config)" { class: step }
+  resolve: "resolve_settings()\nCLI > ENV > Local > User > Defaults" { class: step }
+  plan: "HardwareOptimizationPlan::from_preset()\nRayon-Thread-Pool konfigurieren" { class: step }
+  hwq: "Nur --hw-info?" { class: decision }
+  hwprint: "Hardware- und SIMD-Plan\nauf stdout ausgeben" { class: result }
+}
+
+stage2: "2 · Eingabemodus" {
+  direction: down
+  updateq: "--update-frontmatter\ngesetzt?" { class: decision }
+  update_dir: "Alle .md-Dateien sammeln\n(optional rekursiv)" { class: action }
+  update_single: "Markdown-Datei einlesen" { class: action }
+  matchsrc: "Passende Quelldatei finden\n--source-dir oder Nachbarordner\nnach Format-Priorität" { class: action }
+  backfill: "update_markdown_frontmatter()\nModus: missing | fill-empty" { class: action }
+  backfill_out: "Frontmatter ergänzen / auffüllen\n(nur fehlende oder leere Felder)" { class: result }
+  dispatch: "Eingabe ist\nVerzeichnis?" { class: decision }
+}
+
+stage3: "3 · Datei- und Ordner-Discovery" {
+  direction: down
+  single: "Einzeldatei-Pfad" { class: action }
+  validate: "Format unterstützt?\nAusgabepfad bestimmen" { class: step }
+  sig_skip: "skip-existing\noder --dry-run?" { class: decision }
+  directory: "Directory-Pfad" { class: action }
+  collect: "collect_candidate_groups()\nWalkDir + file_stem-Gruppierung" { class: step }
+  emptyq: "Gruppen\ngefunden?" { class: decision }
+  emptyout: "Hinweis ausgeben,\nErfolg zurückgeben" { class: skip }
+  group: "Pro Format-Gruppe:\nbestes Format nach Priorität\n(Tier 1 > 2 > 3 > 4)" { class: step }
+  skipdup: "Duplikate und\nskip-existing / dry-run\nbehandeln" { class: decision }
+}
+
+stage4: "4 · Dokument-Konvertierung" {
+  direction: down
+  sig_conv: "convert_document_to_markdown()" { class: action }
+  fallback: "Kandidaten in Prioritätsreihenfolge\nkonvertieren (Fallback bei Fehler)" { class: action }
+  docq: "Datei ist\nPDF?" { class: decision }
+  native: "anydoc::to_markdown()\n(nur bei --ocr auto)" { class: step }
+  ocrq: "NeedsOcr\noder Fehler?" { class: decision }
+  hybrid: "convert_pdf_hybrid()\nDetails: 03-pdf-hybrid-pipeline.d2" { class: action }
+  anydoc: "anydoc::to_markdown()\nDOCX, ODT, XLSX, PPTX,\nEPUB, RTF, CSV" { class: step }
+}
+
+stage5: "5 · Frontmatter und Ausgabe" {
+  direction: down
+  fm: "apply_frontmatter_with_status()\nPreserve oder neu erzeugen\nDetails: 05-frontmatter-pipeline.d2" { class: action }
+  write: "Markdown schreiben\nDatei oder stdout" { class: result }
+  summary: "Summary:\nkonvertiert / übersprungen / Fehler" { class: result }
+}
+
+stage1.start -> stage1.parse
+stage1.parse -> stage1.loadcfg
+stage1.loadcfg -> stage1.resolve
+stage1.resolve -> stage1.plan
+stage1.plan -> stage1.hwq
+stage1.hwq -> stage1.hwprint: ja
+stage1.hwq -> stage2.updateq: nein
+
+stage2.updateq -> stage2.update_single: ja, Datei
+stage2.updateq -> stage2.update_dir: ja, Ordner
+stage2.updateq -> stage2.dispatch: nein
+stage2.update_single -> stage2.matchsrc
+stage2.update_dir -> stage2.matchsrc
+stage2.matchsrc -> stage2.backfill
+stage2.backfill -> stage2.backfill_out
+
+stage2.dispatch -> stage3.single: nein
+stage2.dispatch -> stage3.directory: ja
+
+stage3.single -> stage3.validate
+stage3.validate -> stage3.sig_skip
+stage3.sig_skip -> stage4.sig_conv: nein
+stage3.sig_skip -> stage5.write: ja, überspringen
+
+stage3.directory -> stage3.collect
+stage3.collect -> stage3.emptyq
+stage3.emptyq -> stage3.emptyout: nein
+stage3.emptyq -> stage3.group: ja
+stage3.group -> stage3.skipdup
+stage3.skipdup -> stage4.fallback: nein
+stage3.skipdup -> stage5.summary: ja, überspringen
+
+stage4.sig_conv -> stage4.docq
+stage4.fallback -> stage4.docq
+stage4.fallback -> stage5.fm: Erfolg
+stage4.docq -> stage4.native: ja
+stage4.docq -> stage4.anydoc: nein
+stage4.native -> stage4.ocrq
+stage4.ocrq -> stage4.hybrid: ja
+stage4.ocrq -> stage4.anydoc: nein
+stage4.hybrid -> stage5.fm
+stage4.anydoc -> stage5.fm
+stage4.sig_conv -> stage5.fm
+stage5.fm -> stage5.write
+stage5.write -> stage5.summary: Directory-Modus

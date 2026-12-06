@@ -1,0 +1,82 @@
+title: |md
+  # Hardware-adaptive Optimierung
+  Von der Hardware-Erkennung zum ONNX-Ausführungsplan
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 4
+grid-gap: 24
+
+classes: {
+  io: { style: { fill: "#f8fafc"; stroke: "#334155"; font-color: "#0f172a"; border-radius: 20; font-size: 13 } }
+  detect: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  decision: { style: { fill: "#ffedd5"; stroke: "#ea580c"; font-color: "#0f172a"; border-radius: 6; font-size: 12 } }
+  plan: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  cuda: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  coreml: { style: { fill: "#ffe4e6"; stroke: "#e11d48"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  cpu: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  consumer: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+}
+
+stage1: "1 · Erkennung oder Preset" {
+  direction: down
+  preset: "--hw-profile\nauto | intel-6c-64g-8vram |\nmac-m1-32g | mac-m5-max-64g |\ncpu-simd" { class: io; shape: oval }
+  presetq: "Preset oder\nAuto-Erkennung?" { class: decision }
+  detect: "detect_host_hardware()\nsysinfo: Kerne, RAM\nruntime SIMD, GPU/VRAM-Probe" { class: detect }
+  flip: "Force CPU Only\n(cpu-simd)" { class: decision }
+  caps: "HardwareCapabilities\nCPU-Marke, physische/logische Kerne,\nRAM, VRAM, Unified Memory,\nSIMD-Set, Accelerator" { class: plan }
+  branch: "Accelerator-Typ" { class: decision }
+}
+
+stage2: "2 · Tuning nach Beschleuniger" {
+  direction: down
+  cuda: "NVIDIA CUDA\nVRAM-Arena begrenzt (6 GB bei 8 GB)\nworkers = min(VRAM/3500, 4, phys/3)\nintra = phys/workers (2-4)\nchunk = 16 / 12 / 8 nach RAM\nDPI = 150" { class: cuda }
+  coreml: "Apple CoreML\nM5 Max / M4 Max / Ultra:\n  4-6 Worker, 24 Seiten, 180 DPI\nM1 mit >= 32 GB:\n  2-3 Worker, 12 Seiten, 150 DPI\nBasis-M-Chip:\n  1-2 Worker, 6 Seiten, 150 DPI" { class: coreml }
+  cpu: "Intel OpenVINO oder CPU-SIMD\nworkers = phys/3 (1-4)\nintra = phys/workers (2-4)\nchunk = workers*4 (4-16)\nDPI = 150" { class: cpu }
+}
+
+stage3: "3 · Ausführungsplan" {
+  direction: down
+  plan: "HardwareOptimizationPlan\nocr_workers, intra/inter_threads,\npage_chunk_size, default_render_dpi,\ndetection_limit_standard = 960,\ndetection_limit_escalated = 2560,\npreload_escalated_detector (RAM >= 32 GB),\nrayon_threads = logische Kerne (1-16)" { class: plan }
+}
+
+stage4: "4 · Konsumenten" {
+  direction: down
+  ortsession: "build_ort_session_config()\nEP-Reihenfolge und Session-Optionen" { class: consumer }
+  ep: "ONNX Execution Provider\nCoreML / CUDA / OpenVINO / CPU\n+ SIMD-Fallback" { class: consumer }
+  ocr: "HardwareAwareOcrEngine\nWorker-Anzahl + Session-Threads" { class: consumer }
+  pdf: "convert_pdf_hybrid()\nChunk-Größe + Render-DPI" { class: consumer }
+  rayon: "Globale Rayon-Pool-Größe\n(siehe main::run)" { class: consumer }
+  renderer: "Renderer/SIMD-Pfad\nCoreGraphics + rgba_to_rgb_simd" { class: consumer }
+}
+
+stage1.preset -> stage1.presetq
+stage1.presetq -> stage1.detect: auto
+stage1.presetq -> stage1.flip: cpu-simd
+stage1.presetq -> stage1.caps: festes Preset
+stage1.detect -> stage1.caps
+stage1.flip -> stage1.caps
+stage1.caps -> stage1.branch
+
+stage1.branch -> stage2.cuda
+stage1.branch -> stage2.coreml
+stage1.branch -> stage2.cpu
+stage2.cuda -> stage3.plan
+stage2.coreml -> stage3.plan
+stage2.cpu -> stage3.plan
+
+stage3.plan -> stage4.ortsession
+stage3.plan -> stage4.ocr
+stage3.plan -> stage4.pdf
+stage3.plan -> stage4.rayon
+stage3.plan -> stage4.renderer
+stage4.ortsession -> stage4.ep
+stage4.ep -> stage4.ocr

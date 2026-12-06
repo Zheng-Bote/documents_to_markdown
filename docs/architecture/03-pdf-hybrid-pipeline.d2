@@ -1,0 +1,113 @@
+title: |md
+  # Hybrid-PDF-Pipeline
+  Native Textextraktion, selektives PP-OCRv6 und Seiten-Fusion
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 5
+grid-gap: 24
+
+classes: {
+  io: { style: { fill: "#f8fafc"; stroke: "#334155"; font-color: "#0f172a"; border-radius: 20; font-size: 13 } }
+  step: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  decision: { style: { fill: "#ffedd5"; stroke: "#ea580c"; font-color: "#0f172a"; border-radius: 6; font-size: 12 } }
+  engine: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  gpu: { style: { fill: "#ffe4e6"; stroke: "#e11d48"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  result: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  fallback: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 12; stroke-dash: 4 } }
+}
+
+stage1: "1 · Native Extraktion und Routing" {
+  direction: down
+  pdf: "PDF-Datei" { class: io; shape: cylinder }
+  read: "fs::read()\nBytes in den Speicher" { class: step }
+  extract: "pdf_inspector::extract_pages_markdown_mem()\nnative Seiten + pages_needing_ocr" { class: step }
+  autoq: "ocr == auto\nund keine Seite\nbenötigt OCR?" { class: decision }
+  native_only: "assemble_pages_markdown()\n100 % native PDF-Texte" { class: result }
+  offq: "ocr == off?" { class: decision }
+  off_out: "native Seiten ausgeben\nOCR-Seiten überspringen\n(Warnung bei Bedarf)" { class: fallback }
+  route: "route_ocr_pages()\nauto: nur erkannte Seiten\nforce: alle Seiten" { class: step }
+}
+
+stage2: "2 · OCR-Engine-Initialisierung" {
+  direction: down
+  engine_init: "get_or_init_ocr_engine()\nOnceLock + Mutex Cache" { class: engine }
+  modelstore: "ModelStore::from_options()\nPP-OCRv6 Small im lokalen Cache\nOffline: nur Cache, kein Download" { class: engine }
+  ortload: "ensure_onnx_runtime_loaded()\nORT_DYLIB_PATH / Homebrew /\nMultiarch-Pfade" { class: gpu }
+  build: "HardwareAwareOcrEngine::build()\n1 Worker-Paar pro plan.ocr_workers" { class: engine }
+  accelq: "Accelerator-EP\ninitialisierbar?" { class: decision }
+  accel: "CoreML / CUDA / OpenVINO\n+ CPU-Fallback im EP-Graph" { class: gpu }
+  cpu: "ONNX Runtime Level-3\n+ SIMD-CPU Fallback" { class: fallback }
+}
+
+stage3: "3 · Seiten-Rendering" {
+  direction: down
+  chunks: "routed_pages.chunks(\nplan.page_chunk_size)" { class: step }
+  render: "AdaptivePdfRenderer::render_pages()\n1. PDFium\n2. macOS CoreGraphics\n3. lopdf XObject-Extraktor" { class: step }
+  simd: "rgba_to_rgb_simd()\nNEON / AVX2 / SSE\n+ SIMD-Tinten-Vorfilter" { class: step }
+}
+
+stage4: "4 · PP-OCRv6-Inferenz" {
+  direction: down
+  workers: "HardwareAwareOcrEngine::recognize()\nRayon-Pool über Seiten-Chunks" { class: engine }
+  blankq: "Seite praktisch\nleer?" { class: decision }
+  skipblank: "leere OcrPage\nohne Netzwerk-Inferenz" { class: fallback }
+  detect: "TextDetectionPredictor\n960 px Standard\n2560 px eskaliert bei dichten Seiten" { class: gpu }
+  crop: "Quad-Sortierung + TextCropping" { class: step }
+  recognize: "TextRecognitionPredictor\nConfidence-Filter" { class: gpu }
+}
+
+stage5: "5 · Fusion und Ergebnis" {
+  direction: down
+  fuse: "fuse_ocr_pages()\nnative Seiten + OCR-Spans\npro Chunk" { class: step }
+  merge: "Seiten in Dokumentreihenfolge\nzusammenführen" { class: step }
+  assemble: "assemble_fused_markdown()" { class: step }
+  report: "PdfConversionReport\nMarkdown + Timings + Backend + EP" { class: result }
+  degrade: "Graceful Degradation:\nnative Seiten behalten,\nOCR-Seiten auslassen" { class: fallback }
+}
+
+stage1.pdf -> stage1.read
+stage1.read -> stage1.extract
+stage1.extract -> stage1.autoq
+stage1.autoq -> stage1.native_only: ja
+stage1.autoq -> stage1.offq: nein
+stage1.offq -> stage1.off_out: ja
+stage1.offq -> stage1.route: nein
+
+stage1.route -> stage2.engine_init: Engine
+stage1.route -> stage3.chunks: Seiten
+
+stage2.engine_init -> stage2.modelstore
+stage2.modelstore -> stage2.ortload
+stage2.ortload -> stage2.build
+stage2.build -> stage2.accelq
+stage2.accelq -> stage2.accel: ja
+stage2.accelq -> stage2.cpu: nein
+stage2.engine_init -> stage5.degrade: Fehler und\nnative Seiten vorhanden
+
+stage2.accel -> stage4.workers
+stage2.cpu -> stage4.workers
+stage3.chunks -> stage3.render
+stage3.render -> stage3.simd
+stage3.simd -> stage4.workers
+
+stage4.workers -> stage4.blankq
+stage4.blankq -> stage4.skipblank: ja
+stage4.blankq -> stage4.detect: nein
+stage4.detect -> stage4.crop
+stage4.crop -> stage4.recognize
+stage4.recognize -> stage5.fuse
+stage4.skipblank -> stage5.fuse
+
+stage5.fuse -> stage5.merge
+stage5.merge -> stage5.assemble
+stage5.assemble -> stage5.report
+stage5.degrade -> stage5.report

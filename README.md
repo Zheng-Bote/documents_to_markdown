@@ -257,3 +257,9 @@ Every CLI parameter can also be set via environment variables (precedence: **`CL
 | `--ollama-url` | `DOCUMENTS_TO_MD_OLLAMA_URL` | Fallback: `OLLAMA_HOST` |
 | `--ollama-timeout` | `DOCUMENTS_TO_MD_OLLAMA_TIMEOUT` | Seconds (`>= 1`) |
 | `-v, --verbose` | `DOCUMENTS_TO_MD_VERBOSE` | Boolean |
+
+---
+
+## Architecture
+
+The architecture documentation with D2 diagrams (system context, module map, conversion and PDF/OCR pipelines, hardware-adaptive plan, frontmatter, configuration precedence, and build/runtime topology) lives in [`docs/architecture`](docs/architecture/README.md). Regenerate all SVGs with `docs/architecture/render.sh`.

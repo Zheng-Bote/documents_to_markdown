@@ -1,0 +1,71 @@
+title: |md
+  # Systemkontext
+  `documents_to_md` – Akteure, Kernsystem und externe Abhängigkeiten
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+
+classes: {
+  actor: { style: { fill: "#f8fafc"; stroke: "#334155"; font-color: "#0f172a"; border-radius: 16; font-size: 13 } }
+  system: { style: { fill: "#dbeafe"; stroke: "#2563eb"; stroke-width: 2; font-color: "#0f172a"; border-radius: 12; font-size: 15 } }
+  engine: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 14 } }
+  module: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 14 } }
+  external: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 14 } }
+  file: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 14 } }
+  optional: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 14; stroke-dash: 4 } }
+  gpu: { style: { fill: "#ffe4e6"; stroke: "#e11d48"; font-color: "#0f172a"; border-radius: 8; font-size: 14 } }
+}
+
+actors: Akteure {
+  cli_user: "CLI-Nutzer:in\nTerminal, Skripte, CI" { class: actor }
+  mac_user: "macOS-Nutzer:in\nFinder, Drag & Drop" { class: actor }
+}
+
+system: documents_to_md {
+  class: system
+
+  entry: "CLI-Entrypoint\nmain.rs" { class: engine }
+  settings: "Settings-Resolver\nconfig.rs" { class: module }
+  convert: "Format-Konverter\nanydoc" { class: module }
+  pdf: "Hybrid-PDF-Pipeline\npdf_ocr.rs" { class: module }
+  fm: "Frontmatter-Generator\nfrontmatter.rs" { class: module }
+  hw: "Hardware-Planer\nhardware.rs" { class: module }
+}
+
+externals: "Externe Systeme und Bibliotheken" {
+  anydoc: "anydoc\nDOCX, ODT, XLSX, PPTX,\nEPUB, RTF, CSV, PDF" { class: external }
+  pdfinsp: "pdf-inspector\nnative PDF-Textextraktion,\nOCR-Routing und Fusion" { class: external }
+  ort: "ONNX Runtime\n+ PP-OCRv6 Small\n(oar-ocr / ort)" { class: gpu }
+  os: "OS-PDF-Stack\nPDFium / CoreGraphics /\nPure-Rust lopdf" { class: external }
+  ollama: "Ollama\nlokal, strikt opt-in" { class: optional }
+  cfg: "TOML-Konfiguration\nund YAML-Template" { class: file }
+  fs: "Dateisystem\nQuelldokumente,\nMarkdown-Ziele, Obsidian-Vault" { class: file }
+}
+
+actors.cli_user -> system.entry: startet
+actors.mac_user -> system.entry: startet
+
+system.entry -> system.settings: lädt
+system.settings -> system.hw: wählt Profil
+system.entry -> system.convert: Datei / Ordner
+system.entry -> system.pdf: PDF-Pfad
+system.entry -> system.fm: nach Konvertierung
+
+system.convert -> externals.anydoc: konvertiert
+system.pdf -> externals.anydoc: schneller Pfad
+system.pdf -> externals.pdfinsp: Seitenanalyse
+system.pdf -> externals.ort: PP-OCRv6-Inferenz
+system.pdf -> externals.os: Seiten-Rasterung
+
+system.fm -> externals.ollama: optionale\nAnreicherung
+system.settings -> externals.cfg: liest
+system.convert -> externals.fs: liest Quellen
+system.fm -> externals.fs: schreibt `.md`

@@ -254,3 +254,9 @@ Jeder CLI-Parameter kann auch über Umgebungsvariablen gesetzt werden (Prioritä
 | `--ollama-url` | `DOCUMENTS_TO_MD_OLLAMA_URL` | Fallback: `OLLAMA_HOST` |
 | `--ollama-timeout` | `DOCUMENTS_TO_MD_OLLAMA_TIMEOUT` | Sekunden (`>= 1`) |
 | `-v, --verbose` | `DOCUMENTS_TO_MD_VERBOSE` | Boolean |
+
+---
+
+## Architektur
+
+Die Architektur-Dokumentation mit D2-Diagrammen (Systemkontext, Modulkarte, Konvertierungs- und PDF/OCR-Pipelines, hardware-adaptiver Plan, Frontmatter, Konfigurationsvorrang und Build-/Laufzeit-Topologie) liegt unter [`docs/architecture`](docs/architecture/README.md). Alle SVGs lassen sich mit `docs/architecture/render.sh` neu erzeugen.

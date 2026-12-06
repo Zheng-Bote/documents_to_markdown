@@ -1,0 +1,68 @@
+title: |md
+  # Modul- und Abhängigkeitskarte
+  Rust-Module, ihre Verantwortlichkeiten und externen Crates
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 4
+grid-gap: 28
+
+classes: {
+  entry: { style: { fill: "#dbeafe"; stroke: "#2563eb"; stroke-width: 2; font-color: "#0f172a"; border-radius: 10; font-size: 13 } }
+  module: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  support: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  crate: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  gpu: { style: { fill: "#ffe4e6"; stroke: "#e11d48"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+}
+
+entry: "Orchestrierung" {
+  direction: down
+  main: "main.rs\n\nrun() und Exit-Code\nCli + EffectiveSettings\ncollect_candidate_groups()\nconvert_single_file()\nconvert_directory()\nupdate_frontmatter_*()" { class: entry }
+}
+
+support: "Konfiguration und Hardware" {
+  direction: down
+  config: "config.rs\n\nEnvOverrides (DOCUMENTS_TO_MD_*)\nAppConfig::load / merge / parse_toml\nUser- und Local-TOML-Discovery" { class: module }
+  hardware: "hardware.rs\n\nHardwareProfilePreset\nHardwareOptimizationPlan\nbuild_ort_session_config()\nrgba_to_rgb_simd()\nSIMD-Tinten-Vorfilter" { class: support }
+}
+
+engines: "Konvertierung und Anreicherung" {
+  direction: down
+  pdfocr: "pdf_ocr.rs\n\nAdaptivePdfRenderer\nHardwareAwareOcrEngine\nconvert_pdf_hybrid()\nensure_onnx_runtime_loaded()" { class: module }
+  frontmatter: "frontmatter.rs\n\nextract_document_metadata()\nTitel-, Beschreibungs- und Tag-Ableitung\nFrontmatterTemplate\napply_frontmatter_with_status()\nupdate_markdown_frontmatter()" { class: module }
+  ollama: "ollama.rs\n\nbuild_document_excerpt()\nbuild_enrichment_prompt()\nenrich_frontmatter()\n/api/generate + JSON-Schema" { class: module }
+}
+
+deps: "Externe Crates" {
+  direction: down
+  document: "anydoc\nDOCX, ODT, XLSX, PPTX,\nEPUB, RTF, CSV, PDF" { class: crate }
+  pdf: "pdf-inspector\nnative PDF-Seiten,\nOCR-Routing, Fusion" { class: crate }
+  ocr: "oar-ocr + ort\nPP-OCRv6 Predictors,\nONNX Runtime Bindings" { class: gpu }
+  parsing: "serde / serde_json / quick-xml\nzip / lopdf / image" { class: crate }
+  system: "sysinfo / rayon / walkdir\ndirs / chrono" { class: crate }
+  net: "ureq\nOllama HTTP" { class: crate }
+}
+
+entry.main -> support.config: lädt Konfiguration
+entry.main -> support.hardware: erzeugt Plan
+entry.main -> engines.pdfocr: PDF-Pfad
+entry.main -> engines.frontmatter: Frontmatter
+entry.main -> engines.ollama: optional
+
+support.hardware -> engines.pdfocr: Tuning
+engines.frontmatter -> engines.ollama: opt-in Anreicherung
+
+entry.main -> deps.document: konvertiert
+engines.pdfocr -> deps.pdf: Seitenanalyse
+engines.pdfocr -> deps.ocr: OCR-Inferenz
+engines.frontmatter -> deps.parsing: Metadaten
+support.hardware -> deps.system: Erkennung
+engines.ollama -> deps.net: HTTP

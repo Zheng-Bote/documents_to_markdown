@@ -1,0 +1,73 @@
+title: |md
+  # Build- und Laufzeit-Topologie
+  Cargo-Build, macOS-App-Bundle und Laufzeitabhängigkeiten
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 3
+grid-gap: 24
+
+classes: {
+  source: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  build: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  artifact: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  runtime: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  external: { style: { fill: "#ffe4e6"; stroke: "#e11d48"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  file: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+}
+
+build: "1 · Build-Zeit" {
+  direction: down
+  src: "src/*.rs\nCargo.toml + Cargo.lock" { class: source }
+  cargo: "cargo build --release\nRUSTFLAGS=-C target-cpu=native" { class: build }
+  make: "Makefile\nbuild / macos-app /\nmacos-dmg / linux-package" { class: build }
+}
+
+artifacts: "2 · Artefakte und Startwege" {
+  direction: down
+  bin: "target/release/documents_to_md\nCLI-Binary" { class: artifact }
+  bundle: "DocumentsToMd.app\nContents/MacOS/documents_to_md-bin\n+ Launcher + .icns" { class: artifact }
+  dist: "dist/\n.tar.gz, .dmg, .zip, Checksums" { class: artifact }
+  shell: "Terminal / Skripte\nCLI-Flags, ENV" { class: runtime }
+  finder: "Finder / Drag & Drop\nDocumentsToMd.app" { class: runtime }
+  script: "macos-launcher.sh\nosascript-Dialoge:\nDatei/Ordner, Skip/Preserve, Rekursiv" { class: runtime }
+}
+
+runtime: "3 · Laufzeit" {
+  direction: down
+  process: "documents_to_md\nKonvertierungsprozess" { class: runtime }
+  config: "TOML-Konfiguration\nUser + Local" { class: file }
+  template: "templates/entity.md\noder eigenes YAML-Template" { class: file }
+  cache: "PP-OCRv6-Modell-Cache\n(lokal, ~31 MB)" { class: file }
+  out: "Markdown-Zieldateien\nObsidian-Vault" { class: file }
+  ort: "libonnxruntime.dylib / .so\nHomebrew oder ORT_DYLIB_PATH" { class: external }
+  pdfium: "PDFium (optional)\nsonst CoreGraphics / lopdf" { class: external }
+  ollama: "Ollama HTTP API\n127.0.0.1:11434 (optional)" { class: external }
+}
+
+build.src -> build.cargo
+build.cargo -> build.make
+build.make -> artifacts.bin
+build.make -> artifacts.bundle
+build.make -> artifacts.dist
+
+artifacts.shell -> runtime.process: startet bin
+artifacts.finder -> artifacts.script: öffnet App
+artifacts.script -> runtime.process: exec bin
+artifacts.bin -> runtime.process: Binärdatei
+
+runtime.process -> runtime.config: liest
+runtime.process -> runtime.template: liest
+runtime.process -> runtime.cache: lädt Modelle
+runtime.process -> runtime.out: schreibt
+runtime.process -> runtime.ort: dlopen
+runtime.process -> runtime.pdfium: optionale Rasterung
+runtime.process -> runtime.ollama: opt-in

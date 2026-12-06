@@ -1,0 +1,58 @@
+title: |md
+  # Konfigurationsauflösung
+  Vorrangregeln, Discovery und Validierung
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+
+classes: {
+  layer: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  low: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  high: { style: { fill: "#dbeafe"; stroke: "#2563eb"; stroke-width: 2; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  decision: { style: { fill: "#ffedd5"; stroke: "#ea580c"; font-color: "#0f172a"; border-radius: 6; font-size: 12 } }
+  file: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  stop: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 12; stroke-dash: 4 } }
+  result: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+}
+
+levels: "Vorrangschichtung\nniedrig -> hoch" {
+  direction: down
+  defaults: "1. Built-in Defaults\nClap- und AppConfig-Defaults" { class: low }
+  user: "2. User-Konfiguration\n~/.config/documents_to_md/config.toml\noder dirs::config_dir()/documents_to_md" { class: layer }
+  local: "3. Projekt-Konfiguration\n./.documents_to_md.toml" { class: layer }
+  env: "4. Umgebungsvariablen\nDOCUMENTS_TO_MD_*\n(leere Strings = unset)" { class: layer }
+  cli: "5. CLI-Flags\nhöchste Priorität" { class: high }
+}
+
+flagsq: "--config oder\n--no-config?" { class: decision }
+explicit: "Explizite Datei\nAppConfig::from_file()" { class: file }
+noconfig: "Keine Datei-Konfiguration\nnur Defaults" { class: stop }
+
+merge: "AppConfig::merge()\nFelder mit Some(...) überschreiben" { class: result }
+settings: "EffectiveSettings\nCLI > ENV > Local > User > Defaults" { class: result }
+validate: "Validierung\nunbekannte Sektionen/Keys ablehnen,\nskip_existing + preserve_frontmatter\nnicht gleichzeitig true" { class: stop }
+
+levels.defaults -> levels.user: überschrieben von
+levels.user -> levels.local: überschrieben von
+levels.local -> levels.env: überschrieben von
+levels.env -> levels.cli: überschrieben von
+levels.cli -> flagsq
+
+flagsq -> explicit: --config
+flagsq -> noconfig: --no-config
+flagsq -> merge: automatische Discovery
+levels.user -> merge
+levels.local -> merge
+explicit -> merge
+noconfig -> merge
+merge -> settings
+settings -> validate
+validate -> settings: gültig

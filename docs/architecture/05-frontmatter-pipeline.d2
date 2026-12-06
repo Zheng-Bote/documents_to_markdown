@@ -1,0 +1,110 @@
+title: |md
+  # Frontmatter-Pipeline
+  Metadaten, Titel, Beschreibung, Tags und Obsidian-YAML
+| { near: top-center; style.font-size: 26 }
+
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    pad: 28
+  }
+}
+
+direction: right
+grid-columns: 4
+grid-gap: 24
+
+classes: {
+  io: { style: { fill: "#f8fafc"; stroke: "#334155"; font-color: "#0f172a"; border-radius: 20; font-size: 13 } }
+  step: { style: { fill: "#e0f2fe"; stroke: "#0284c7"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  decision: { style: { fill: "#ffedd5"; stroke: "#ea580c"; font-color: "#0f172a"; border-radius: 6; font-size: 12 } }
+  source: { style: { fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#0f172a"; border-radius: 8; font-size: 12 } }
+  derive: { style: { fill: "#ede9fe"; stroke: "#7c3aed"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+  optional: { style: { fill: "#fef9c3"; stroke: "#ca8a04"; font-color: "#0f172a"; border-radius: 8; font-size: 12; stroke-dash: 4 } }
+  result: { style: { fill: "#dcfce7"; stroke: "#16a34a"; font-color: "#0f172a"; border-radius: 8; font-size: 13 } }
+}
+
+stage1: "1 · Eingaben und Vorrang" {
+  direction: down
+  md: "Rohes Markdown\naus anydoc / OCR" { class: io; shape: document }
+  src: "Quelldatei\n(Pfad + Metadaten)" { class: io; shape: document }
+  out: "Zielpfad\n(optional)" { class: io; shape: document }
+  opts: "FrontmatterOptions\nenabled, preserve, template,\nsource_format, max_tags, ..." { class: io; shape: document }
+  preserveq: "preserve_existing\nund Ziel hat YAML?" { class: decision }
+  preserved: "Bestehendes YAML\nunverändert übernehmen,\nBody neu einsetzen" { class: result }
+  enabledq: "Frontmatter\naktiviert?" { class: decision }
+  passthrough: "Markdown unverändert" { class: result }
+  backfill: "Separater Modus:\n--update-frontmatter\nmissing | fill-empty" { class: optional }
+}
+
+stage2: "2 · Metadaten und Heuristiken" {
+  direction: down
+  meta: "extract_document_metadata()\nPDF /Info, OOXML docProps/core.xml,\nODF meta.xml, EPUB .opf" { class: source }
+  heuristic: "Fallback-Heuristiken\nH1-Scan, Intro-Filter,\nPDF-Zeilenumbruch-Reparatur" { class: source }
+  backfill_out: "Bestehende Frontmatter\nergänzen oder auffüllen" { class: result }
+}
+
+stage3: "3 · Feld-Ableitung" {
+  direction: down
+  title: "resolve_document_title()\n1. plausibler Metadaten-Titel\n2. erste sinnvolle H1\n3. Dateiname" { class: derive }
+  notebook: "resolve_notebook()\n--notebook > Zielordnername" { class: derive }
+  source: "format_source_link()\nrelative | wikilink |\nfile-uri | absolute" { class: derive }
+  descq: "Beschreibung\nkonfiguriert?" { class: decision }
+  descr: "--description\n> Ollama\n> eingebettete Metadaten\n> Markdown-Heuristik" { class: derive }
+  tagq: "Tags\nberechnet?" { class: decision }
+  tags: "--tag\n> Ollama\n> eingebettete Keywords\n> Bigramm-/Token-Heuristik\n(normalisiert, max_tags)" { class: derive }
+  ollamaq: "Ollama-Modell\nkonfiguriert?" { class: decision }
+  ollama: "enrich_frontmatter()\nExcerpt + Prompt + JSON-Schema\nFallback bei Fehler/Timeout" { class: optional }
+}
+
+stage4: "4 · Rendering und Ausgabe" {
+  direction: down
+  templateq: "Eigenes YAML-\nTemplate?" { class: decision }
+  render_tpl: "FrontmatterTemplate::render()\nPlatzhalter + Schema-Keys" { class: step }
+  render_def: "FrontmatterData::render_yaml()\nStandard-Schema" { class: step }
+  final: "YAML-Block\n--- ... ---" { class: result }
+  compose: "combine_frontmatter_and_body()\nYAML + Leerzeile + Markdown" { class: result }
+  final_md: "Fertige Markdown-Datei\noder stdout" { class: result }
+}
+
+stage1.md -> stage1.preserveq
+stage1.src -> stage1.preserveq
+stage1.out -> stage1.preserveq
+stage1.opts -> stage1.preserveq
+stage1.preserveq -> stage1.preserved: ja
+stage1.preserveq -> stage1.enabledq: nein
+stage1.enabledq -> stage1.passthrough: nein
+stage1.enabledq -> stage2.meta: ja
+
+stage2.meta -> stage3.title
+stage2.meta -> stage3.notebook
+stage2.meta -> stage3.source
+stage2.meta -> stage3.descq
+stage2.meta -> stage3.tagq
+stage2.heuristic -> stage3.title
+stage2.heuristic -> stage3.descq
+stage2.heuristic -> stage3.tagq
+stage1.backfill -> stage2.backfill_out
+
+stage3.descq -> stage3.descr: nein und\nOllama aus
+stage3.descq -> stage3.ollamaq: Ollama aktiv
+stage3.tagq -> stage3.tags: nein und\nOllama aus
+stage3.tagq -> stage3.ollamaq: Ollama aktiv
+stage3.ollamaq -> stage3.ollama: ja
+stage3.ollama -> stage3.descr: description
+stage3.ollama -> stage3.tags: tags
+
+stage3.descr -> stage4.templateq
+stage3.tags -> stage4.templateq
+stage3.title -> stage4.templateq
+stage3.notebook -> stage4.templateq
+stage3.source -> stage4.templateq
+
+stage4.templateq -> stage4.render_tpl: ja
+stage4.templateq -> stage4.render_def: nein
+stage4.render_tpl -> stage4.final
+stage4.render_def -> stage4.final
+stage4.final -> stage4.compose
+stage4.compose -> stage4.final_md
+stage1.preserved -> stage4.final_md
