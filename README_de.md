@@ -22,6 +22,12 @@ Ein schnelles, hardware-adaptives Rust CLI-Programm für **macOS** und **Linux**
 
 ---
 
+## Architecture
+
+![System Context](docs/architecture/00-system-context.svg)
+
+---
+
 ## Hardware-Adaptive Profile & SIMD-Optimierung
 
 Mit `--hw-info` lässt sich die erkannte Hardware und der berechnete Ausführungsplan anzeigen. Über `--hw-profile <PROFIL>` kann zudem jedes Referenz-Profil gezielt ausgewählt oder simuliert werden:
