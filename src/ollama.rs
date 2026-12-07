@@ -7,6 +7,7 @@
 //! the offline pure-Rust heuristics on any error or timeout.
 
 use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -25,6 +26,37 @@ pub const MAX_EXCERPT_CHARS: usize = 6_000;
 
 /// Maximum character budget reserved for the document heading outline.
 const MAX_OUTLINE_CHARS: usize = 1_800;
+
+/// Context window limit sent to Ollama (`options.num_ctx`).
+/// Keeps KV-cache memory bounded (~20 GB instead of ~63 GB for 262k-context models like
+/// `qwen3.6:27b`) while leaving ample room for the bounded 6,000-character excerpt + prompt.
+pub const DEFAULT_OLLAMA_NUM_CTX: usize = 8_192;
+
+/// Upper bound on generated tokens (`options.num_predict`) for the compact JSON response
+/// (1-sentence `description` + up to `max_tags` short tags).
+pub const DEFAULT_OLLAMA_NUM_PREDICT: usize = 512;
+
+/// Caches `(endpoint, model)` pairs that rejected the top-level `"think": false` parameter
+/// (non-thinking models such as `qwen2.5:7b` or `llama3.2` return HTTP 400 when `think` is set).
+static MODELS_WITHOUT_THINK_PARAM: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn models_without_think_cache() -> &'static Mutex<HashSet<(String, String)>> {
+    MODELS_WITHOUT_THINK_PARAM.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn model_rejects_think_param(endpoint: &str, model: &str) -> bool {
+    let guard = models_without_think_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.contains(&(endpoint.to_string(), model.to_string()))
+}
+
+fn mark_model_without_think_param(endpoint: &str, model: &str) {
+    let mut guard = models_without_think_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert((endpoint.to_string(), model.to_string()));
+}
 
 /// Runtime configuration for optional local Ollama enrichment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,15 +214,19 @@ Document:\n\
 #[derive(Serialize)]
 struct OllamaGenerateRequest<'a> {
     model: &'a str,
-    prompt: String,
+    prompt: &'a str,
     stream: bool,
-    format: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
+    format: &'a serde_json::Value,
     options: OllamaGenerateOptions,
 }
 
 #[derive(Serialize)]
 struct OllamaGenerateOptions {
     temperature: f32,
+    num_ctx: usize,
+    num_predict: usize,
 }
 
 #[derive(Deserialize)]
@@ -206,8 +242,69 @@ struct OllamaRawEnrichment {
     tags: Vec<String>,
 }
 
+fn build_generate_payload<'a>(
+    model: &'a str,
+    prompt: &'a str,
+    schema: &'a serde_json::Value,
+    disable_thinking: bool,
+) -> OllamaGenerateRequest<'a> {
+    OllamaGenerateRequest {
+        model,
+        prompt,
+        stream: false,
+        think: disable_thinking.then_some(false),
+        format: schema,
+        options: OllamaGenerateOptions {
+            temperature: 0.2,
+            num_ctx: DEFAULT_OLLAMA_NUM_CTX,
+            num_predict: DEFAULT_OLLAMA_NUM_PREDICT,
+        },
+    }
+}
+
+fn is_unsupported_think_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("think")
+        && (lower.contains("not support")
+            || lower.contains("unsupported")
+            || lower.contains("unknown field")
+            || lower.contains("invalid"))
+}
+
+fn post_ollama_generate(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    model: &str,
+    body_json: &str,
+) -> Result<(u16, String)> {
+    let mut response = agent
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .send(body_json.as_bytes())
+        .with_context(|| {
+            format!(
+                "HTTP request to Ollama endpoint {} failed (model '{}')",
+                endpoint, model
+            )
+        })?;
+
+    let status = response.status().as_u16();
+    let raw_body = response
+        .body_mut()
+        .read_to_string()
+        .context("Failed to read Ollama HTTP response body")?;
+
+    Ok((status, raw_body))
+}
+
 /// Queries the local Ollama `/api/generate` endpoint and parses the structured JSON
 /// frontmatter enrichment response.
+///
+/// Sends `"think": false` for thinking-capable models (e.g. `qwen3.6:27b`, `qwen3`) so they
+/// do not spend the timeout budget on chain-of-thought reasoning before emitting the small
+/// JSON object, and caps `options.num_ctx` / `options.num_predict` to keep KV-cache memory
+/// bounded. If a non-thinking model rejects `"think": false` with HTTP 400, the request is
+/// transparently retried without `"think"` and cached for the remainder of the process.
 pub fn enrich_frontmatter(
     cfg: &OllamaConfig,
     title: &str,
@@ -215,6 +312,28 @@ pub fn enrich_frontmatter(
     max_tags: usize,
 ) -> Result<OllamaEnrichment> {
     let endpoint = cfg.generate_endpoint();
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = agent_config.into();
+
+    enrich_frontmatter_with_sender(&endpoint, &cfg.model, title, markdown, max_tags, |body| {
+        post_ollama_generate(&agent, &endpoint, &cfg.model, body)
+    })
+}
+
+fn enrich_frontmatter_with_sender<F>(
+    endpoint: &str,
+    model: &str,
+    title: &str,
+    markdown: &str,
+    max_tags: usize,
+    mut send: F,
+) -> Result<OllamaEnrichment>
+where
+    F: FnMut(&str) -> Result<(u16, String)>,
+{
     let prompt = build_enrichment_prompt(title, markdown, max_tags);
 
     let schema = serde_json::json!({
@@ -229,37 +348,33 @@ pub fn enrich_frontmatter(
         "required": ["description", "tags"]
     });
 
-    let payload = OllamaGenerateRequest {
-        model: &cfg.model,
-        prompt,
-        stream: false,
-        format: schema,
-        options: OllamaGenerateOptions { temperature: 0.2 },
-    };
-
+    let send_think_false = !model_rejects_think_param(endpoint, model);
+    let payload = build_generate_payload(model, &prompt, &schema, send_think_false);
     let body_json =
         serde_json::to_string(&payload).context("Failed to serialize Ollama request JSON")?;
 
-    let agent_config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
-        .build();
-    let agent: ureq::Agent = agent_config.into();
+    let (mut status, mut raw_body) = send(&body_json)?;
 
-    let mut response = agent
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .send(body_json.as_bytes())
-        .with_context(|| {
-            format!(
-                "HTTP request to Ollama endpoint {} failed (model '{}')",
-                endpoint, cfg.model
-            )
-        })?;
+    // Non-thinking models (e.g. qwen2.5:7b, llama3.2) return HTTP 400 when `think` is passed.
+    // Cache that fact and immediately retry without `think`.
+    if status == 400 && send_think_false && is_unsupported_think_error(&raw_body) {
+        mark_model_without_think_param(endpoint, model);
+        let fallback_payload = build_generate_payload(model, &prompt, &schema, false);
+        let fallback_json = serde_json::to_string(&fallback_payload)
+            .context("Failed to serialize fallback Ollama request JSON")?;
+        (status, raw_body) = send(&fallback_json)?;
+    }
 
-    let raw_body = response
-        .body_mut()
-        .read_to_string()
-        .context("Failed to read Ollama HTTP response body")?;
+    if !(200..=299).contains(&status) {
+        let preview: String = raw_body.trim().chars().take(300).collect();
+        bail!(
+            "Ollama endpoint {} returned HTTP {} for model '{}': {}",
+            endpoint,
+            status,
+            model,
+            preview
+        );
+    }
 
     parse_ollama_envelope(&raw_body, max_tags)
 }
@@ -433,5 +548,139 @@ Combining BM25 lexical matching with dense vector embeddings enables accurate of
         );
         let err = enrich_frontmatter(&cfg, "Doc", "# Heading\n\nBody text.", 5).unwrap_err();
         assert!(format!("{err:#}").contains("HTTP request to Ollama endpoint"));
+    }
+
+    #[test]
+    fn test_generate_payload_sets_think_false_and_context_limits() -> Result<()> {
+        let schema = serde_json::json!({"type": "object"});
+
+        let with_think_false =
+            serde_json::to_value(build_generate_payload("qwen3.6:27b", "hello", &schema, true))?;
+        assert_eq!(with_think_false["model"], "qwen3.6:27b");
+        assert_eq!(with_think_false["stream"], false);
+        assert_eq!(with_think_false["think"], false);
+        assert_eq!(with_think_false["options"]["num_ctx"], DEFAULT_OLLAMA_NUM_CTX);
+        assert_eq!(
+            with_think_false["options"]["num_predict"],
+            DEFAULT_OLLAMA_NUM_PREDICT
+        );
+
+        let without_think =
+            serde_json::to_value(build_generate_payload("qwen2.5:7b", "hello", &schema, false))?;
+        assert!(without_think.get("think").is_none());
+        assert_eq!(without_think["options"]["num_ctx"], DEFAULT_OLLAMA_NUM_CTX);
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_unsupported_think_error_detection() {
+        assert!(is_unsupported_think_error(
+            r#"{"error":"\"qwen2.5:7b\" does not support thinking"}"#
+        ));
+        assert!(is_unsupported_think_error(
+            r#"{"error":"json: unknown field \"think\""}"#
+        ));
+        assert!(!is_unsupported_think_error(
+            r#"{"error":"model \"missing\" not found"}"#
+        ));
+    }
+
+    #[test]
+    fn test_enrich_frontmatter_sends_think_false_and_retries_non_thinking_models() -> Result<()> {
+        let endpoint = "http://mock-ollama.local:11434/api/generate";
+        let model = "mock-non-think:7b";
+        let mut captured_requests: Vec<serde_json::Value> = Vec::new();
+
+        let mut mock_send = |body: &str| -> Result<(u16, String)> {
+            let parsed: serde_json::Value = serde_json::from_str(body)?;
+            let has_think = parsed.get("think").is_some();
+            captured_requests.push(parsed);
+
+            if has_think {
+                Ok((
+                    400,
+                    r#"{"error":"\"mock-non-think:7b\" does not support thinking"}"#.to_string(),
+                ))
+            } else {
+                Ok((
+                    200,
+                    r#"{"model":"mock-non-think:7b","response":"{\"description\":\"Compact architecture overview.\",\"tags\":[\"architecture\",\"rust\"]}"}"#.to_string(),
+                ))
+            }
+        };
+
+        // Call 1: sends `think: false` -> 400 -> automatically retries without `think` -> 200
+        let first = enrich_frontmatter_with_sender(
+            endpoint,
+            model,
+            "Arch",
+            "# Intro\n\nSystem design basics.",
+            5,
+            &mut mock_send,
+        )?;
+        assert_eq!(
+            first.description.as_deref(),
+            Some("Compact architecture overview.")
+        );
+        assert_eq!(first.tags, vec!["architecture", "rust"]);
+
+        // Call 2: hits cache and omits `think` directly on the first attempt -> 200
+        let second = enrich_frontmatter_with_sender(
+            endpoint,
+            model,
+            "Arch",
+            "# Intro\n\nSystem design basics.",
+            5,
+            &mut mock_send,
+        )?;
+        assert_eq!(second.tags, vec!["architecture", "rust"]);
+
+        assert_eq!(captured_requests.len(), 3);
+        assert_eq!(captured_requests[0]["think"], false);
+        assert_eq!(
+            captured_requests[0]["options"]["num_ctx"],
+            DEFAULT_OLLAMA_NUM_CTX
+        );
+        assert_eq!(
+            captured_requests[0]["options"]["num_predict"],
+            DEFAULT_OLLAMA_NUM_PREDICT
+        );
+        assert!(captured_requests[1].get("think").is_none());
+        assert!(captured_requests[2].get("think").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_enrich_frontmatter_thinking_model_succeeds_on_first_request() -> Result<()> {
+        let endpoint = "http://mock-ollama.local:11434/api/generate";
+        let model = "qwen3.6:27b-mock";
+        let mut calls = 0usize;
+
+        let res = enrich_frontmatter_with_sender(
+            endpoint,
+            model,
+            "Software-Systeme reviewen",
+            "# Software-Systeme reviewen\n\nArchitekturbewertung mit LASR.",
+            5,
+            |body| {
+                calls += 1;
+                let parsed: serde_json::Value = serde_json::from_str(body)?;
+                assert_eq!(parsed["think"], false);
+                assert_eq!(parsed["options"]["num_ctx"], DEFAULT_OLLAMA_NUM_CTX);
+                assert_eq!(parsed["options"]["num_predict"], DEFAULT_OLLAMA_NUM_PREDICT);
+                Ok((
+                    200,
+                    r#"{"model":"qwen3.6:27b-mock","response":"{\"description\":\"Strukturierte Bewertung von Software-Architekturen mit der LASR-Methode.\",\"tags\":[\"software-architektur\",\"lasr\",\"reviews\"]}"}"#.to_string(),
+                ))
+            },
+        )?;
+
+        assert_eq!(calls, 1);
+        assert_eq!(
+            res.description.as_deref(),
+            Some("Strukturierte Bewertung von Software-Architekturen mit der LASR-Methode.")
+        );
+        assert_eq!(res.tags, vec!["software-architektur", "lasr", "reviews"]);
+        Ok(())
     }
 }

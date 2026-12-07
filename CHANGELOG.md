@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
+### Added
+- **Architecture Documentation (`docs/architecture`)**:
+  - Added D2 architecture diagrams (system context, module map, conversion & hybrid PDF/OCR pipelines, hardware-adaptive plan, frontmatter pipeline, config precedence, build/runtime topology) and Structurizr C4 workspace with SVG render scripts.
+
+### Fixed
+- **Ollama Enrichment for Thinking-Capable & Large-Context Models (`src/ollama.rs`)**:
+  - Disabled reasoning output (`"think": false`) on `/api/generate` requests so thinking-by-default models (e.g. `qwen3.6:27b`, `qwen3`) emit the compact frontmatter JSON directly instead of spending the HTTP timeout budget on chain-of-thought tokens.
+  - Added transparent HTTP 400 retry and per-process caching when targeting non-thinking models (e.g. `qwen2.5:7b`, `llama3.2`) that reject the `think` parameter.
+  - Bounded `options.num_ctx` (`8192`) and `options.num_predict` (`512`) to prevent large-context models (e.g. 262k context) from allocating excessive KV-cache memory alongside PP-OCRv6 workers.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
