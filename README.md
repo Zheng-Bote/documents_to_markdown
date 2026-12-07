@@ -22,6 +22,12 @@ A fast, hardware-adaptive Rust CLI tool for **macOS** and **Linux** that convert
 
 ---
 
+## Architecture
+
+![System Context](docs/architecture/00-system-context.svg)
+
+---
+
 ## Hardware-Adaptive Profiles & SIMD Optimization
 
 Run `documents_to_md --hw-info` to inspect the detected host hardware and computed execution plan. You can also explicitly select or benchmark reference profiles using `--hw-profile <PROFILE>`:
